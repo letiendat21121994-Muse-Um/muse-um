@@ -163,7 +163,7 @@ check, and `/health` returning 200.
 ```
 
 Each step prints `[PASS]`/`[FAIL]`; non-zero exit if any step fails.
-The persistence and token recovery suite has 93 checks.
+The persistence and token recovery suite has 94 checks.
 
 ## Roadmap — v1 for Windows (30 days)
 

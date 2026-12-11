@@ -358,14 +358,22 @@ async def ws_credential(method, **fields):
         return await _ws_rpc(ws, {"type": method, "id": "credential", **fields})
 
 
-async def ws_close_account(token):
+async def ws_close_account(token, state_path):
     import websockets
     async with websockets.connect(WS_URL) as ws:
         login = await _ws_rpc(ws, {"type": "login", "id": "close-login", "token": token})
         if login.get("type") != "login_result":
-            return False
+            return False, False
+        backup = state_path.with_suffix(".test-backup")
+        state_path.rename(backup)
+        state_path.mkdir()
+        try:
+            failed = await _ws_rpc(ws, {"type": "close", "id": "close-fails"})
+        finally:
+            state_path.rmdir()
+            backup.rename(state_path)
         reply = await _ws_rpc(ws, {"type": "close", "id": "close-account"})
-        return reply.get("type") == "close_result"
+        return failed.get("code") == "STATE_UNAVAILABLE", reply.get("type") == "close_result"
 
 
 # ---------------------------------------------------------------- main ----
@@ -1228,7 +1236,9 @@ print(json.dumps(checks))
              asyncio.run(ws_credential("login", token=oldest)).get("code") == "AUTH_REQUIRED"
              and all(asyncio.run(ws_credential("login", token=token)).get("type") == "login_result"
                      for token in (first, second)))
-        closed = asyncio.run(ws_close_account(second))
+        failed, closed = asyncio.run(ws_close_account(second, relay_state_path))
+        step("failed close returns STATE_UNAVAILABLE; same socket retries successfully",
+             failed and closed)
         revived = pair_token()
         step("host-issued pair code recovers a closed account without restoring old tokens",
              closed and all(asyncio.run(ws_credential("login", token=token)).get("code") == "AUTH_REQUIRED"

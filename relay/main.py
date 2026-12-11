@@ -174,13 +174,13 @@ class RelayState:
         storage.save(self.state_file, accounts, rooms, audit)
         self.accounts, self.rooms, self.audit = accounts, rooms, audit
 
-    def put_account(self, account_id: str, account: dict, *, event=None) -> None:
+    def put_account(self, account_id: str, account: dict, *, event=None, reply_socket=None) -> None:
         prior = self.accounts.get(account_id, {}).get("token_hashes", [])
         self.commit(accounts=self.accounts | {account_id: account}, event=event)
         revoked = {_token_id(digest) for digest in prior if digest not in account["token_hashes"]}
         if revoked:
             for ws, meta in self.conn_meta.items():
-                if meta["account_id"] == account_id and meta.get("token_id") in revoked:
+                if ws is not reply_socket and meta["account_id"] == account_id and meta.get("token_id") in revoked:
                     asyncio.create_task(ws.close(4001, "account credential revoked"))
 
     def issue_pair_token(self, account_id: str) -> str:
@@ -705,13 +705,16 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
 
     # -- close (§4): destroys the session and revokes the account tokens -----
     if msg_type == "close":
+        if not _require_session(state, meta):
+            await _send_error(ws, req_id, "AUTH_REQUIRED", "login required")
+            return
         session_id = meta["session_id"]
         account_id = meta["account_id"]
-        if _require_session(state, meta):
-            meta.pop("token_id", None)
-            state.put_account(account_id, {**state.accounts[account_id], "token_hashes": [],
-                                           "revoked": True},
-                              event=_event("revoke_account", account_id, account_id=account_id))
+        state.put_account(account_id, {**state.accounts[account_id], "token_hashes": [],
+                                       "revoked": True},
+                          event=_event("revoke_account", account_id, account_id=account_id),
+                          reply_socket=ws)
+        meta.pop("token_id", None)
         if session_id is not None:
             state.sessions.pop(session_id, None)
         meta["session_id"] = None
