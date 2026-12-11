@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+log = logging.getLogger(__name__)
 
 
 class StateWriteError(OSError):
@@ -76,3 +79,13 @@ def save(path: Path, accounts: dict, rooms: dict) -> None:
                 temp_path.unlink(missing_ok=True)
             except OSError:
                 pass
+    if os.name == "posix":
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            # The replacement is already visible; keep in-memory state in sync.
+            log.exception("Relay state was replaced but its directory could not be synced")
