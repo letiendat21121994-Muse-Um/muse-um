@@ -160,15 +160,15 @@ class Daemon:
         saved = _read_dict(self.state_dir / "session.json")
         previous = dict(saved)
         self.room_id = saved.get("room_id") or saved.get("last_room_id") or self._saved_room
-        last_room = self.room_id
         if self.room_id:
             try:
                 joined = await self.client.room_join(self.room_id)
                 self.room_joined = True
                 self.members = joined.get("members", []) or []
             except RelayError as exc:
-                if exc.code != "NOT_FOUND":
+                if exc.code not in {"NOT_FOUND", "FORBIDDEN"}:
                     raise
+                self._saved_room = None
                 self.room_id = None
                 self.room_joined = False
                 self.members = []
@@ -177,7 +177,7 @@ class Daemon:
                 "session_id": self.session_id,
                 "account_id": self.account_id,
                 "room_id": self.room_id,
-                "last_room_id": self.room_id or last_room,
+                "last_room_id": self.room_id,
                 "relay_url": self.relay_url,
             }
         )

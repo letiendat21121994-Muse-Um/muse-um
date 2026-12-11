@@ -1277,6 +1277,22 @@ print(json.dumps(checks))
         _, denied = asyncio.run(ws_login_and_invoke(revived, "", "read_file", {}))
         step("member cannot invoke even with private capability", denied.get("code") == "FORBIDDEN")
 
+        denied_state = tmp / "denied-room"
+        denied_state.mkdir()
+        _, denied_pair = http_json("POST", "/api/pair", {"account_id": rotate["account_id"]})
+        paired = run_client(denied_state, "pair", "--code", denied_pair["code"])
+        denied_session = denied_state / "session.json"
+        denied_session.write_text(json.dumps({"room_id": room_id, "last_room_id": room_id}))
+        try:
+            started = run_client(denied_state, "daemon", "start")
+            connected = wait_for(lambda: daemon_connected(denied_state), 10)
+            saved = json.loads(denied_session.read_text())
+            step("daemon connects and drops saved room when Relay denies membership",
+                 paired.returncode == started.returncode == 0 and bool(connected)
+                 and saved.get("room_id") is None and saved.get("last_room_id") is None)
+        finally:
+            run_client(denied_state, "daemon", "stop")
+
         origin = {"Origin": RELAY_URL}
         login_req = urllib.request.Request(
             RELAY_URL + "/api/session", json.dumps({"token": acc_a["token"]}).encode(),
