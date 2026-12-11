@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 let me, room, newest, oldest, replyTo, pending, generation = 0, loading;
 let timer;
 const historyById = new Map();
+const loadedSequences = new Set();
 
 async function api(path, body) {
   const response = await fetch("/api/" + path, body === undefined ? {} : {
@@ -28,6 +29,7 @@ function showLogin() {
   generation++;
   $("messages").replaceChildren();
   historyById.clear();
+  loadedSequences.clear();
   $("members").replaceChildren();
   $("rooms").replaceChildren();
   $("post").reset();
@@ -67,6 +69,7 @@ function renderMessage(message, replyContext) {
   }
   li.append(text, button);
   historyById.set(message.id, message);
+  loadedSequences.add(message.seq);
   return li;
 }
 async function loadMessages(direction = "newer") {
@@ -90,7 +93,9 @@ async function loadMessages(direction = "newer") {
       newest = page.next_seq;
     }
     $("more").hidden = oldest === undefined || oldest <= page.first_seq;
-    if (direction !== "older" && newest > page.ack_seq) await api(path + "/ack", {seq: newest});
+    let contiguous = page.ack_seq;
+    while (loadedSequences.has(contiguous + 1)) contiguous++;
+    if (contiguous > page.ack_seq) await api(path + "/ack", {seq: contiguous});
   } finally {
     if (loading === version) loading = undefined;
   }
@@ -108,6 +113,7 @@ async function selectRoom() {
   $("gap").textContent = "";
   $("messages").replaceChildren();
   historyById.clear();
+  loadedSequences.clear();
   $("members").replaceChildren();
   $("more").hidden = true;
   $("post").hidden = !room;
