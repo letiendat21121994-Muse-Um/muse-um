@@ -23,6 +23,7 @@ function secret(text = "") {
 function showLogin() {
   clearInterval(timer);
   me = null;
+  room = null;
   generation++;
   $("messages").replaceChildren();
   $("members").replaceChildren();
@@ -73,11 +74,15 @@ async function loadMessages() {
   }
 }
 async function selectRoom() {
-  room = $("rooms").value;
+  const selected = $("rooms").value;
+  if (room !== selected) {
+    $("post").reset();
+    reply();
+    pending = null;
+  }
+  room = selected;
   const version = ++generation;
   cursor = 0;
-  reply();
-  pending = null;
   $("gap").textContent = "";
   $("messages").replaceChildren();
   $("members").replaceChildren();
