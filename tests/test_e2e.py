@@ -352,6 +352,22 @@ async def ws_pair_code_rejected(code: str) -> bool:
         return reply.get("type") == "error" and reply.get("code") == "BAD_MESSAGE"
 
 
+async def ws_credential(method, **fields):
+    import websockets
+    async with websockets.connect(WS_URL) as ws:
+        return await _ws_rpc(ws, {"type": method, "id": "credential", **fields})
+
+
+async def ws_close_account(token):
+    import websockets
+    async with websockets.connect(WS_URL) as ws:
+        login = await _ws_rpc(ws, {"type": "login", "id": "close-login", "token": token})
+        if login.get("type") != "login_result":
+            return False
+        reply = await _ws_rpc(ws, {"type": "close", "id": "close-account"})
+        return reply.get("type") == "close_result"
+
+
 # ---------------------------------------------------------------- main ----
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="muse-um-e2e-"))
@@ -378,7 +394,8 @@ def main() -> int:
             return summary()
         relay_state_path = tmp / "relay-state.json"
         relay_env = dict(os.environ, RELAY_HOST="127.0.0.1", PYTHONPATH=str(REPO_ROOT),
-                         RELAY_STATE_FILE=str(relay_state_path), RELAY_HISTORY_LIMIT="6")
+                         RELAY_STATE_FILE=str(relay_state_path), RELAY_HISTORY_LIMIT="6",
+                         RELAY_MAX_TOKENS_PER_ACCOUNT="2", RELAY_AUDIT_LIMIT="3")
         relay = start_proc(relay_argv, relay_env, log_dir / "relay.log")
         ok = bool(wait_for(
             lambda: http_json("GET", "/health")[0] == 200, 30, 0.5))
@@ -1187,6 +1204,26 @@ print(json.dumps(checks))
                        "--text", "reply after Relay restart")
         step("rejoined daemon can reply to a retained pre-restart message",
              r.returncode == 0 and bool(MSG_RE.search(r.stdout)))
+
+        _, rotate = http_json("POST", "/api/accounts", {"name": "Rotate"})
+        def pair_token():
+            _, pair = http_json("POST", "/api/pair", {"account_id": rotate["account_id"]})
+            return asyncio.run(ws_credential("pair", code=pair["code"]))["token"]
+
+        oldest = rotate["token"]
+        first, second = pair_token(), pair_token()
+        step("pair rotation evicts the oldest token and keeps the two newest",
+             asyncio.run(ws_credential("login", token=oldest)).get("code") == "AUTH_REQUIRED"
+             and all(asyncio.run(ws_credential("login", token=token)).get("type") == "login_result"
+                     for token in (first, second)))
+        closed = asyncio.run(ws_close_account(second))
+        revived = pair_token()
+        step("host-issued pair code recovers a closed account without restoring old tokens",
+             closed and all(asyncio.run(ws_credential("login", token=token)).get("code") == "AUTH_REQUIRED"
+                            for token in (first, second))
+             and asyncio.run(ws_credential("login", token=revived)).get("account_id") == rotate["account_id"])
+        saved_audit = json.loads(relay_state_path.read_text())["audit"]
+        step("audit retains only latest configured events", len(saved_audit) == 3)
 
         return summary()
     finally:
