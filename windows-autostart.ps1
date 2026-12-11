@@ -10,7 +10,7 @@ if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
     throw 'Create the Windows .venv and install requirements first (see QUICKSTART.md).'
 }
 
-$Config = Get-Content -LiteralPath (Join-Path $Repo 'windows-host.json') -Raw | ConvertFrom-Json
+$Config = Get-Content -LiteralPath (Join-Path $Repo 'windows-host.json') -Encoding UTF8 -Raw | ConvertFrom-Json
 $Address = $null
 if ($Config.RELAY_HOST -notmatch '^100\.\d{1,3}\.\d{1,3}\.\d{1,3}$' -or
     -not [System.Net.IPAddress]::TryParse($Config.RELAY_HOST, [ref]$Address) -or
