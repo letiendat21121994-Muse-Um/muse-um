@@ -3,6 +3,45 @@
 Chạy Relay + Panel + 2 client demo ngay trên máy này (không cần máy host
 Windows, không cần Tailscale).
 
+## Windows host: tự chạy Relay + Panel khi đăng nhập
+
+Sau khi bản thay đổi được duyệt, cài Python 3.12 và đăng nhập Tailscale trên
+Windows host. Mở **Windows PowerShell** bằng tài khoản sẽ dùng để đăng nhập
+máy, rồi chạy từ thư mục repo:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item windows-host.example.json windows-host.json
+tailscale ip -4
+notepad windows-host.json
+```
+
+Điền IP Tailscale IPv4 của host vào `RELAY_HOST` và đường dẫn tuyệt đối đến
+thư mục chia sẻ vào `MUSE_UM_ROOT_DIR` (trong JSON, dùng dấu `/` hoặc hai
+dấu backslash). Panel tự dùng cùng địa chỉ và port của Relay. File
+`windows-host.json` được gitignore; không commit IP thật, secret hay token.
+Nếu đặt `RELAY_STATE_FILE`, dùng đường dẫn tuyệt đối ngoài repo hoặc giữ
+mặc định `relay-state.json` (gitignore). Không dùng chung file cho nhiều
+Relay; backup riêng vì nó chứa lịch sử phòng.
+State chỉ được lưu từ khi chạy phiên bản này; không thể khôi phục dữ liệu
+đã mất từ Relay cũ chỉ lưu trong RAM.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\windows-autostart.ps1
+# Chạy thử ngay sau khi đã dừng Relay/Panel chạy thủ công:
+Start-ScheduledTask -TaskName 'Muse-UM Relay'
+Start-ScheduledTask -TaskName 'Muse-UM Panel'
+```
+
+Hai task chạy ở lần **đăng nhập Windows** tiếp theo, không chạy trước logon.
+Relay sẽ được Task Scheduler thử lại nếu Tailscale chưa sẵn sàng; Panel tự
+reconnect. Kiểm tra `http://<IP-Tailscale-host>:8000/health` trả 200 và
+`panel_online: true`; khi cần xem `windows-relay.log` / `windows-panel.log`.
+Dừng hoặc gỡ hai task trong Task Scheduler nếu không muốn chạy nữa.
+Chỉ cho phép các IP Tailscale đã duyệt qua firewall, không bind mọi
+interface và **không forward port 8000 ra Internet**.
+
 ## 1. Chạy demo
 
 ```bash

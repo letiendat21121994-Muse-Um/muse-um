@@ -6,6 +6,8 @@ Reads the Relay bind settings from the environment (PROTOCOL.md §0):
 - ``RELAY_PORT``            — port, default ``8000``.
 - ``RELAY_ALLOW_PUBLIC_BIND`` — must be ``1``/``true`` to allow binding
   ``0.0.0.0``; default ``False``.
+- ``RELAY_STATE_FILE`` — JSON state file, default ``relay-state.json`` at checkout root.
+- ``RELAY_HISTORY_LIMIT`` — maximum retained messages per room, default 500.
 
 This module is check layer 1 of 2: :func:`load_config` refuses a public
 bind without the flag. ``relay/main.py`` repeats the same check
@@ -17,9 +19,12 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
+DEFAULT_STATE_FILE = Path(__file__).resolve().parent.parent / "relay-state.json"
+DEFAULT_HISTORY_LIMIT = 500
 
 #: Values accepted as "true" for RELAY_ALLOW_PUBLIC_BIND (PROTOCOL.md §0).
 _TRUE_VALUES = {"1", "true"}
@@ -32,6 +37,8 @@ class RelayConfig:
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     allow_public_bind: bool = False
+    state_file: Path = DEFAULT_STATE_FILE
+    history_limit: int = DEFAULT_HISTORY_LIMIT
 
 
 def validate_public_bind(host: str, allow_public_bind: bool) -> None:
@@ -75,7 +82,15 @@ def load_config(env: dict | None = None) -> RelayConfig:
         raise ValueError(f"Invalid RELAY_PORT {port_raw!r}: out of range 1-65535")
     allow_public_bind = (env.get("RELAY_ALLOW_PUBLIC_BIND") or "").strip().lower() in _TRUE_VALUES
     validate_public_bind(host, allow_public_bind)
-    return RelayConfig(host=host, port=port, allow_public_bind=allow_public_bind)
+    state_file = Path(env.get("RELAY_STATE_FILE") or DEFAULT_STATE_FILE).expanduser()
+    try:
+        history_limit = int(env.get("RELAY_HISTORY_LIMIT") or DEFAULT_HISTORY_LIMIT)
+    except ValueError as exc:
+        raise ValueError("RELAY_HISTORY_LIMIT must be a positive integer") from exc
+    if history_limit < 1:
+        raise ValueError("RELAY_HISTORY_LIMIT must be a positive integer")
+    return RelayConfig(host=host, port=port, allow_public_bind=allow_public_bind,
+                       state_file=state_file, history_limit=history_limit)
 
 
 # Backwards-friendly alias.

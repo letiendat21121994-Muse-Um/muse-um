@@ -40,7 +40,8 @@ What it does (see PROTOCOL.md for the contract each step checks):
      errors/attempts, restart timeout is JSON, and stop interrupts backoff.
  13. Unix IPC endpoint/framing, deterministic Windows pipe names, and
      Windows service module import without pywin32 on Linux.
- 14. GET /health -> 200 (re-checked at the end).
+  14. GET /health -> 200 (re-checked at the end).
+  15. Restart Relay with both daemons alive and verify durable room state.
 
 Every step prints [PASS]/[FAIL]; the exit code is non-zero if any step
 fails. All child processes are terminated and temp dirs removed on exit.
@@ -332,6 +333,25 @@ async def ws_login_and_invoke(token: str, root_id: str, tool: str,
         return login, reply
 
 
+async def ws_room_history(token: str, room_id: str) -> list[dict]:
+    import websockets
+    async with websockets.connect(WS_URL) as ws:
+        login = await _ws_rpc(ws, {"type": "login", "id": "history-login",
+                                   "token": token, "via_account_login": True})
+        if login.get("type") != "login_result":
+            return []
+        response = await _ws_rpc(ws, {"type": "room_list", "id": "history-list",
+                                      "room_id": room_id})
+        return response.get("messages", [])
+
+
+async def ws_pair_code_rejected(code: str) -> bool:
+    import websockets
+    async with websockets.connect(WS_URL) as ws:
+        reply = await _ws_rpc(ws, {"type": "pair", "id": "restart-pair", "code": code})
+        return reply.get("type") == "error" and reply.get("code") == "BAD_MESSAGE"
+
+
 # ---------------------------------------------------------------- main ----
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="muse-um-e2e-"))
@@ -356,8 +376,10 @@ def main() -> int:
             step("relay start", False,
                  "relay/main.py not found — Relay not built yet")
             return summary()
-        env = dict(os.environ, RELAY_HOST="127.0.0.1", PYTHONPATH=str(REPO_ROOT))
-        relay = start_proc(relay_argv, env, log_dir / "relay.log")
+        relay_state_path = tmp / "relay-state.json"
+        relay_env = dict(os.environ, RELAY_HOST="127.0.0.1", PYTHONPATH=str(REPO_ROOT),
+                         RELAY_STATE_FILE=str(relay_state_path), RELAY_HISTORY_LIMIT="6")
+        relay = start_proc(relay_argv, relay_env, log_dir / "relay.log")
         ok = bool(wait_for(
             lambda: http_json("GET", "/health")[0] == 200, 30, 0.5))
         if not step("relay start + GET /health -> 200", ok,
@@ -1097,6 +1119,69 @@ print(json.dumps(checks))
         step("GET /health -> 200 at end",
              code_http == 200 and health.get("status") == "ok",
              f"HTTP {code_http}: {health}")
+
+        # --- 15. Restart Relay without restarting either client ----------
+        r = run_client(state_b, "room", "join", "--room-id", room_id)
+        if not step("client B joins the original room before the Relay restart",
+                    r.returncode == 0, tail(r.stderr)):
+            return summary()
+        history = asyncio.run(ws_room_history(acc_a["token"], room_id))
+        r = run_client(state_b, "room", "post", "--text", "retain across Relay restart")
+        match = MSG_RE.search(r.stdout)
+        retained = asyncio.run(ws_room_history(acc_a["token"], room_id))
+        if not step("Relay history cap retains the newest six messages",
+                    match is not None and len(history) == len(retained) == 6
+                    and retained[:-1] == history[1:] and retained[-1]["id"] == match.group(0),
+                    f"before={len(history)}, after={len(retained)}; post exit={r.returncode}"):
+            return summary()
+
+        code_http, pending_pair = http_json("POST", "/api/pair",
+                                            {"account_id": acc_a["account_id"]})
+        state_text = relay_state_path.read_text(encoding="utf-8")
+        if not step("Relay state uses token hashes and excludes unused pair codes",
+                    code_http == 200 and pending_pair.get("expires_in") == 300
+                    and pending_pair.get("code") not in state_text
+                    and all(acc["token"] not in state_text and
+                            hashlib.sha256(acc["token"].encode()).hexdigest() in state_text
+                            for acc in (acc_a, acc_b))):
+            return summary()
+        _, accounts_before = http_json("GET", "/api/accounts")
+        _, rooms_before = http_json("GET", "/api/rooms")
+        pid_before = (state_b / "daemon.pid").read_text()
+        session_before = json.loads(session_path.read_text())["session_id"]
+        token_before = (state_b / "account.token").read_bytes()
+
+        relay.kill()
+        relay.wait(timeout=5)
+        relay = start_proc(relay_argv, relay_env, log_dir / "relay.log")
+        ok = wait_for(lambda: http_json("GET", "/api/status", timeout=2)[1]
+                      .get("panel_online") is True, 30)
+        if not step("Relay restart + automatic Panel reconnect", bool(ok)):
+            return summary()
+        step("Relay restores account details, room names and membership",
+             http_json("GET", "/api/accounts") == (200, accounts_before)
+             and http_json("GET", "/api/rooms") == (200, rooms_before))
+        step("an unused pair code is invalid after Relay restart",
+             asyncio.run(ws_pair_code_rejected(pending_pair["code"])))
+        step("saved original token sees identical retained Relay history after restart",
+             asyncio.run(ws_room_history(acc_a["token"], room_id)) == retained)
+
+        def daemon_rejoined() -> bool:
+            try:
+                current = json.loads(session_path.read_text())
+            except (OSError, ValueError):
+                return False
+            return (current.get("session_id") not in (None, session_before)
+                    and current.get("room_id") == room_id and daemon_room_joined(state_b))
+
+        step("same running daemon uses its saved paired token and rejoins the same room",
+             bool(wait_for(daemon_rejoined, 30))
+             and (state_b / "daemon.pid").read_text() == pid_before
+             and (state_b / "account.token").read_bytes() == token_before)
+        r = run_client(state_b, "room", "reply", "--id", retained[-1]["id"],
+                       "--text", "reply after Relay restart")
+        step("rejoined daemon can reply to a retained pre-restart message",
+             r.returncode == 0 and bool(MSG_RE.search(r.stdout)))
 
         return summary()
     finally:

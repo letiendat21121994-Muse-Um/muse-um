@@ -8,8 +8,8 @@ Configuration comes from the environment (see ``relay/config.py``):
 ``RELAY_HOST`` (default ``127.0.0.1``), ``RELAY_PORT`` (default ``8000``),
 ``RELAY_ALLOW_PUBLIC_BIND`` (must be ``1``/``true`` to bind ``0.0.0.0``).
 
-All state is in-memory only: a restart wipes accounts, pair codes, rooms,
-history and sessions (PROTOCOL.md §3).
+Accounts and bounded room history survive restart; pair codes, live
+sessions and Panel roots do not (PROTOCOL.md §3).
 
 Security: never log a login token, root_id or session_id value — only
 masked account/room prefixes and counts (PROTOCOL.md §15).
@@ -32,6 +32,7 @@ Chunked ``Transfer-Encoding`` is not supported (websockets rejects it).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import http
 import json
@@ -50,9 +51,11 @@ from websockets.http11 import Request, Response
 from websockets.protocol import State
 
 try:  # `python -m relay.main` from the repo root
-    from relay.config import load_config
+    from relay import storage
+    from relay.config import RelayConfig, load_config
 except ImportError:  # `python relay/main.py`
-    from config import load_config
+    import storage
+    from config import RelayConfig, load_config
 
 log = logging.getLogger("relay")
 
@@ -124,6 +127,10 @@ def _new_token() -> str:
     return secrets.token_urlsafe(32)
 
 
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
 def _short(value: str, keep: int = 12) -> str:
     """Masked id for logs, e.g. ``acc_d1b23e…`` (never a full secret)."""
     if not isinstance(value, str):
@@ -132,14 +139,15 @@ def _short(value: str, keep: int = 12) -> str:
 
 
 # ---------------------------------------------------------------------------
-# In-memory state (PROTOCOL.md §3)
+# Relay state (PROTOCOL.md §3)
 # ---------------------------------------------------------------------------
 
 class RelayState:
-    def __init__(self) -> None:
-        self.accounts: dict[str, dict] = {}       # id -> {"name", "token"}
+    def __init__(self, config: RelayConfig) -> None:
+        self.state_file = config.state_file
+        self.history_limit = config.history_limit
+        self.accounts, self.rooms = storage.load(self.state_file, self.history_limit)
         self.pair_codes: dict[str, dict] = {}     # code -> {account_id, expires_at, used}
-        self.rooms: dict[str, dict] = {}          # id -> {"name", "members": set, "messages": [...]}
         self.sessions: dict[str, dict] = {}       # session_id -> {"account_id"}
         self.panel_ws = None                      # at most one Panel connection
         self.panel_root_id: str | None = None
@@ -149,6 +157,28 @@ class RelayState:
         self.pending_invokes: dict[str, dict] = {}
         self.connections: set = set()             # all live WS connections
         self.conn_meta: dict = {}                 # ws -> per-connection state
+
+    def put_account(self, account_id: str, account: dict) -> None:
+        accounts = self.accounts | {account_id: account}
+        storage.save(self.state_file, accounts, self.rooms)
+        self.accounts = accounts
+
+    def put_room(self, room_id: str, room: dict) -> None:
+        rooms = self.rooms | {room_id: room}
+        storage.save(self.state_file, self.accounts, rooms)
+        self.rooms = rooms
+
+    def add_member(self, room_id: str, account_id: str) -> dict:
+        room = self.rooms[room_id]
+        if account_id not in room["members"]:
+            room = {**room, "members": room["members"] | {account_id}}
+            self.put_room(room_id, room)
+        return room
+
+    def append_message(self, room_id: str, message: dict) -> None:
+        room = self.rooms[room_id]
+        messages = [*room["messages"], message][-self.history_limit:]
+        self.put_room(room_id, {**room, "messages": messages})
 
     @property
     def panel_online(self) -> bool:
@@ -280,7 +310,11 @@ async def process_request(state: RelayState, connection, request: Request):
     upgrade = request.headers.get("Upgrade", "")
     if upgrade and upgrade.lower() == "websocket":
         return None  # WebSocket handshake — let websockets handle it.
-    return _handle_http(state, connection, request)
+    try:
+        return _handle_http(state, connection, request)
+    except storage.StateWriteError:
+        log.exception("Could not persist Relay state")
+        return _json_response(500, {"error": "could not save Relay state"})
 
 
 def _handle_http(state: RelayState, connection, request: Request) -> Response:
@@ -344,7 +378,7 @@ def _handle_http(state: RelayState, connection, request: Request) -> Response:
             return _json_response(400, {"error": "name is required"})
         account_id = _new_account_id()
         token = _new_token()
-        state.accounts[account_id] = {"name": name.strip(), "token": token}
+        state.put_account(account_id, {"name": name.strip(), "token_hashes": [_token_hash(token)]})
         log.info("account created %s name=%r", _short(account_id), name.strip())
         return _json_response(200, {
             "account_id": account_id, "name": name.strip(), "token": token})
@@ -394,11 +428,11 @@ def _handle_http(state: RelayState, connection, request: Request) -> Response:
             if member_id not in state.accounts:
                 return _json_response(404, {"error": f"account not found: {_short(member_id)}"})
         room_id = _new_room_id()
-        state.rooms[room_id] = {
+        state.put_room(room_id, {
             "name": name.strip() if isinstance(name, str) and name.strip() else "Room",
             "members": set(member_ids),
             "messages": [],
-        }
+        })
         log.info("room created %s", _short(room_id))
         return _json_response(200, {"room_id": room_id})
 
@@ -411,7 +445,7 @@ def _handle_http(state: RelayState, connection, request: Request) -> Response:
         account_id = param("account_id")
         if not isinstance(account_id, str) or account_id not in state.accounts:
             return _json_response(404, {"error": "account not found"})
-        room["members"].add(account_id)
+        state.add_member(room_id, account_id)
         return _json_response(200, {"ok": True})
 
     # -- GET /api/status (never root_id or any token) -------------------------
@@ -511,15 +545,23 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         if entry is None or entry["used"] or entry["expires_at"] < time.time():
             await _send_error(ws, req_id, "BAD_MESSAGE", "invalid or expired pair code")
             return
-        entry["used"] = True
-        account = state.accounts.get(entry["account_id"])
+        account_id = entry["account_id"]
+        account = state.accounts.get(account_id)
         if account is None:
             await _send_error(ws, req_id, "BAD_MESSAGE", "account not found")
             return
+        if not account["token_hashes"]:
+            await _send_error(ws, req_id, "AUTH_REQUIRED", "account token was revoked")
+            return
+        token = _new_token()
+        state.put_account(account_id, {
+            **account, "token_hashes": [*account["token_hashes"], _token_hash(token)],
+        })
+        entry["used"] = True
         await _send_result(ws, req_id, "pair_result",
-                           account_id=entry["account_id"],
+                           account_id=account_id,
                            account_name=account["name"],
-                           token=account["token"])
+                           token=token)
         return
 
     # -- login: requires Panel online, else APP_OFFLINE (§§4, 5) ------------
@@ -532,8 +574,9 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         account_id = None
         account = None
         if isinstance(token, str):
+            digest = _token_hash(token)
             for aid, acc in state.accounts.items():
-                if acc["token"] is not None and hmac.compare_digest(acc["token"], token):
+                if any(hmac.compare_digest(saved, digest) for saved in acc["token_hashes"]):
                     account_id, account = aid, acc
                     break
         if account is None:
@@ -612,14 +655,14 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         await _send(ws, payload)
         return
 
-    # -- close (§4): destroys the session; token removed from Relay RAM -----
+    # -- close (§4): destroys the session and revokes the account tokens -----
     if msg_type == "close":
         session_id = meta["session_id"]
         account_id = meta["account_id"]
+        if account_id is not None and account_id in state.accounts:
+            state.put_account(account_id, {**state.accounts[account_id], "token_hashes": []})
         if session_id is not None:
             state.sessions.pop(session_id, None)
-        if account_id is not None and account_id in state.accounts:
-            state.accounts[account_id]["token"] = None
         meta["session_id"] = None
         meta["account_id"] = None
         meta["joined"] = set()
@@ -639,11 +682,11 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
             await _send_error(ws, req_id, "BAD_MESSAGE", "name must be a string")
             return
         room_id = _new_room_id()
-        state.rooms[room_id] = {
+        state.put_room(room_id, {
             "name": name.strip() if isinstance(name, str) and name.strip() else "Room",
             "members": {account_id},
             "messages": [],
-        }
+        })
         meta["joined"].add(room_id)
         log.info("room created %s by %s", _short(room_id), _short(account_id))
         await _send_result(ws, req_id, "room_create_result", room_id=room_id)
@@ -660,7 +703,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         if not isinstance(target, str) or target not in state.accounts:
             await _send_error(ws, req_id, "NOT_FOUND", "account not found")
             return
-        room["members"].add(target)
+        state.add_member(data["room_id"], target)
         await _send_result(ws, req_id, "room_invite_result", ok=True)
         return
 
@@ -671,7 +714,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         if room is None:
             await _send_error(ws, req_id, "NOT_FOUND", "room not found")
             return
-        room["members"].add(account_id)
+        room = state.add_member(data["room_id"], account_id)
         meta["joined"].add(data["room_id"])
         await _send_result(ws, req_id, "room_join_result",
                            room_id=data["room_id"],
@@ -703,7 +746,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
             "reply_to": None,
             "ts": time.time(),
         }
-        room["messages"].append(message)
+        state.append_message(room_id, message)
         await _send_result(ws, req_id, "room_post_result", message_id=message["id"])
         await _broadcast(state, room_id, message)
         return
@@ -738,7 +781,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
             "reply_to": reply_to,
             "ts": time.time(),
         }
-        room["messages"].append(message)
+        state.append_message(room_id, message)
         await _send_result(ws, req_id, "room_reply_result", message_id=message["id"])
         await _broadcast(state, room_id, message)
         return
@@ -866,7 +909,12 @@ async def _ws_handler(ws, state: RelayState) -> None:
                 await _send_error(ws, req_id, "BAD_MESSAGE",
                                   "message must be a JSON object with a string type")
                 continue
-            await _dispatch(ws, state, meta, data)
+            try:
+                await _dispatch(ws, state, meta, data)
+            except storage.StateWriteError:
+                log.exception("Could not persist Relay state")
+                await _send_error(ws, data.get("id"), "STATE_UNAVAILABLE",
+                                  "could not save Relay state")
     except ConnectionClosed:
         pass
     finally:
@@ -891,7 +939,7 @@ async def main() -> None:
         raise RuntimeError(
             "Refusing to bind RELAY_HOST=0.0.0.0 without "
             "RELAY_ALLOW_PUBLIC_BIND=1 (checked in relay/main.py).")
-    state = RelayState()
+    state = RelayState(config)
 
     async def handler(ws):
         await _ws_handler(ws, state)

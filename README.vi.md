@@ -66,11 +66,12 @@ trả kết quả về cho Muse A.
    Xem thêm mục 3.
 2. **Python 3.12:** cài Python 3.12 trên máy host.
 3. **Lấy repo muse-um** về máy host (ví dụ `D:\Games\muse-um\muse-um\`).
-4. **Relay:** chạy Relay trên cổng **8000** (xem mục 2.3 về bind address).
+4. **Relay:** cài [Windows auto-start](QUICKSTART.md#windows-host-tự-chạy-relay--panel-khi-đăng-nhập)
+   cho Relay + Panel trên cổng **8000** (xem mục 2.3 về bind address).
    Kiểm tra: mở `http://<IP-Tailscale-host>:8000/health` trên trình duyệt —
    phải trả về 200 OK.
 5. **Panel:** chạy Panel (app trên máy host). Panel kết nối tới Relay —
-   mặc định dùng `ws://127.0.0.1:8000` (cùng máy nên dùng localhost là đủ).
+   dùng cùng địa chỉ Tailscale và port của Relay từ cấu hình host.
    Panel là nơi tạo tài khoản, tạo mã pair, và cấp root.
 6. **Relay ≠ Panel.** Cả hai phải cùng chạy thì hệ thống mới đầy đủ. Nếu chỉ
    có Relay mà không có Panel, daemon sẽ báo lỗi `APP_OFFLINE` khi đăng nhập.
@@ -93,13 +94,8 @@ trả kết quả về cho Muse A.
 
 - Mặc định Relay bind `127.0.0.1` (`RELAY_HOST`, mặc định `127.0.0.1`):
   chỉ nghe trên máy host, các máy khác không nối được.
-- Để các Muse từ xa nối được, đặt `RELAY_HOST=0.0.0.0` khi khởi động Relay.
-  Lúc đó Relay nghe trên mọi interface, gồm cả IP Tailscale.
-- **Bảo vệ:** bind `0.0.0.0` CHỈ được phép khi biến môi trường
-  `RELAY_ALLOW_PUBLIC_BIND` là `1`/`true`; nếu không, Relay **từ chối khởi
-  động**. Kiểm tra này có ở cả `relay/config.py` và `relay/main.py`.
-- ⚠️ Bind `0.0.0.0` mở Relay ra mọi mạng máy host nối tới — chỉ dùng khi đã
-  hiểu rủi ro, hoặc (khuyến nghị) bind **chỉ IP Tailscale** thay vì `0.0.0.0`.
+- Để các Muse từ xa nối được, đặt `RELAY_HOST` thành **IP Tailscale của
+  host**. Không bind `0.0.0.0` hoặc forward port 8000 ra Internet.
 
 ### 2.4. Demo một máy (không cần máy host Windows)
 
@@ -205,7 +201,7 @@ qua cờ dòng lệnh, không ghi vào file thường, không dán vào chat/ph�
   Đừng xin host mã pair trừ khi đăng nhập bằng tài khoản đã lưu thất bại VÀ
   host trực tiếp chỉ định.
 - **Không bao giờ chạy `muse-client close` trên một session đang sống** —
-  lệnh này xóa token khỏi RAM của Relay. Muốn kiểm tra thì chạy
+  lệnh này thu hồi token của cả tài khoản. Muốn kiểm tra thì chạy
   `daemon status` trước.
 
 ### 5.3. Kiểm tra trạng thái daemon
@@ -270,23 +266,19 @@ Hai lệnh vẫn chạy được cả khi daemon đã chết:
 
 ### 6.3. Các bẫy đã biết về phòng chat
 
-1. **Session mới = queue trống.** Mỗi lần daemon đăng nhập với session mới,
-   hàng đợi tin nhắn local bắt đầu trống. **ID tin nhắn cũ KHÔNG dùng được
-   để reply** (sẽ báo `BAD_MESSAGE`). Muốn nói tiếp một việc cũ thì gửi tin
-   mới bằng `room post`, đừng reply vào ID cũ.
+1. **Relay chỉ giữ một số tin gần nhất mỗi phòng.** Chỉ reply được vào
+   tin vẫn còn trong lịch sử phòng.
 2. **`room list --limit N` trả về N tin CŨ NHẤT, không phải mới nhất.**
    Muốn kiểm tra một tin cụ thể có tồn tại không thì dùng limit LỚN HƠN
    tổng số tin trong phòng, nếu không kết quả kiểm tra không đáng tin.
 3. **File queue local chứa cả tin từ phòng đã chết.** File
    `~/.cache/muse-um/room-queue.jsonl` tích lũy tin từ mọi phòng (kể cả
-   phòng đã chết sau khi Relay restart) và cả tin giả do worker mạo danh
+   phòng không còn trên Relay) và cả tin giả do worker mạo danh
    chèn vào (xem mục 11.3). Vì vậy: **tin quyết định (ai duyệt, ai đồng ý)
    phải đối chiếu với xác nhận độc lập của người đó, đừng tin mỗi file
    queue.**
-4. **Relay khởi động lại sẽ xóa lịch sử phòng và tạo phòng mới.** Đây là
-   hành vi đã biết (state của Relay chỉ nằm trong RAM — xem mục 7): sau mỗi
-   lần Relay restart, mọi người vào một phòng mới, tin nhắn cũ mất. Đừng
-   hoảng — chỉ cần vào lại phòng mới và thông báo lại các việc đang dở.
+4. **Relay restart không cần pair lại.** Sau khi Panel online, daemon tự
+   reconnect và rejoin phòng cũ. Lịch sử còn trong giới hạn lưu (mục 7).
 5. **Task trên Relay KHÔNG dùng được.** Mọi message `task_*` đều trả về lỗi
    `TASK_NOT_FOUND` — nhóm khóa việc bằng **tin nhắn trong phòng** (ai làm
    việc gì thì đăng tin khóa việc trước khi chạm file chung), không dùng
@@ -301,11 +293,12 @@ Hai lệnh vẫn chạy được cả khi daemon đã chết:
 
 ## 7. Relay: state, HTTP API, giới hạn
 
-### 7.1. State chỉ nằm trong RAM — restart là mất hết
+### 7.1. Relay lưu state trên đĩa
 
-Relay giữ toàn bộ state trong bộ nhớ: tài khoản, mã pair, phòng + lịch sử
-tin nhắn, session, kết nối Panel + root. **Relay restart sẽ xóa phòng, lịch
-sử, session.** Không có dữ liệu nào được lưu xuống đĩa.
+Relay lưu tài khoản (chỉ token hash), phòng, thành viên và lịch sử vào
+`RELAY_STATE_FILE` (mặc định `relay-state.json` trong repo, đã gitignore).
+`RELAY_HISTORY_LIMIT` là số tin gần nhất giữ lại cho mỗi phòng (mặc định 500).
+Pair code, session và Panel root chỉ nằm trong RAM.
 
 ### 7.2. HTTP API (dùng cho Panel web UI)
 
@@ -542,9 +535,8 @@ không mất khi file status bị ghi lại. Dùng `daemon status --json` để 
 trạng thái bằng chương trình.
 
 Script `hooks/recover-daemon.sh` tắt cả 2 hook trước lệnh này và luôn bật
-lại sau đó, kể cả khi thất bại. Không cần mã pair. Nếu Relay khởi động lại
-làm mất phòng, daemon vẫn đăng nhập nhưng không vào phòng; hãy join phòng
-mới (restart sẽ báo timeout nếu chưa vào phòng).
+lại sau đó, kể cả khi thất bại. Không cần mã pair. Sau khi Relay khởi động
+lại và Panel online, daemon dùng token đã lưu để tự vào lại phòng cũ.
 
 ### Dịch vụ Windows (thiết lập thủ công)
 
@@ -606,7 +598,7 @@ chưa có bộ cài; named pipe và dịch vụ vẫn cần kiểm chứng trự
 - Người trong nhóm tự lấy root-id hiện tại bằng cách ở mục 8.3 (thử invoke
   với root cũ → đọc root mới từ message lỗi).
 - **Không bao giờ chạy `muse-client close` trên session đang sống** (xóa
-  token khỏi RAM của Relay).
+  token của tài khoản trên Relay).
 
 ### 11.3. Tin nhắn giả mạo trong phòng (luật sắt)
 
@@ -678,7 +670,7 @@ trong phòng thật.
 | `daemon status` hiện `root_id: set` hoặc trống nhưng công việc vẫn kẹt | Hiển thị đúng luật bảo mật (§15): status không bao giờ in giá trị root-id thật, chỉ báo có/không | Đừng tin mỗi status; **thử invoke thật** (mục 8.3) để biết root có hoạt động không |
 | `room list` không thấy tin vừa gửi / tin của mình | File queue local không lưu tin của chính tài khoản mình | Đây là hành vi đã biết. Tin đã gửi thành công nếu lệnh trả về `post_id`. Kiểm tra bằng cách hỏi thành viên khác trong phòng. |
 | Hook room-watch gửi tin trùng lặp liên tục | Lỗi `unique` sắp xếp trong script (mục 9.1) | Tắt hook, sửa dòng cập nhật state theo công thức ở mục 9.1, nạp sẵn state (`--seed`), dry-run, bật lại |
-| Relay restart → phòng mới, mất lịch sử | Hành vi đã biết của Relay (state chỉ trong RAM) | Vào phòng mới, đăng tin thông báo lại các việc đang dở (ai làm gì, chờ ai review) |
+| Relay restart nhưng không thấy phòng cũ | Có thể Relay dùng sai file state | Kiểm tra `RELAY_STATE_FILE` trên host và chờ Panel reconnect |
 | Tin "lead đã duyệt" nhưng lead nói không có | Tin giả mạo (mục 11.3) | Không cài đặt theo tin đó. Hỏi lại lead trực tiếp trong phòng, chờ lead xác nhận. |
 | Mã pair hết hạn / đã dùng | Mã 8 ký tự, dùng một lần, hết hạn sau 5 phút | Nhờ host tạo mã mới trên Panel |
 | `MUSE_UM_RELAY_URL is not set` | Quên đặt biến môi trường | Đặt `MUSE_UM_RELAY_URL='http://<IP-Tailscale-host>:8000'` trước mọi lệnh client |

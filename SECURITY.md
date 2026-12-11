@@ -17,11 +17,12 @@ never depend on the code staying secret.
   or in a log.
 - `.gitignore` already blocks runtime state (`session.json`,
   `account.token`, `token-key`, `root-id`, `room-queue.jsonl`,
-  `daemon-status.json`, `.env`). Do not force-add an ignored file.
+  `daemon-status.json`, `relay-state.json`, `windows-host.json`,
+  `.env`). Do not force-add an ignored file.
 - If a secret is ever committed by mistake, delete it from the
-  file AND rotate it immediately (new token / new root via a
-  Relay + Panel restart) — deleting the file alone does not remove
-  it from Git history.
+  file AND rotate it immediately — deleting the file alone does not remove
+  it from Git history. A Relay + Panel restart changes roots and sessions
+  but does not revoke login tokens; revoke affected account credentials.
 
 ## Rule 2 — Relay is reachable only via Tailscale, per-IP only
 
@@ -31,9 +32,9 @@ never depend on the code staying secret.
 - Firewall: allow TCP port **8000** only for the specific Tailscale
   IP of each approved Muse machine. Never open the whole Tailscale
   range (`100.64.0.0/10`) and never allow an unknown machine.
-- When a member leaves the group, restart Relay + Panel to
-  invalidate the old `root_id` / sessions, and remove their account
-  from the Panel.
+- When a member leaves the group, revoke their tailnet access and Relay
+  account credentials. Restart Relay + Panel to invalidate live sessions
+  and the old `root_id`.
 
 ## Rule 3 — Never expose port 8000 to the public internet
 

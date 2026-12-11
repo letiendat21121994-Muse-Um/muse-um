@@ -166,9 +166,9 @@ class Daemon:
                 joined = await self.client.room_join(self.room_id)
                 self.room_joined = True
                 self.members = joined.get("members", []) or []
-            except RelayError:
-                # Saved room may be gone after a Relay restart; stay
-                # logged in without a room.
+            except RelayError as exc:
+                if exc.code != "NOT_FOUND":
+                    raise
                 self.room_id = None
                 self.room_joined = False
                 self.members = []

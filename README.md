@@ -67,9 +67,9 @@ prints the next commands. See [`QUICKSTART.md`](QUICKSTART.md).
 
 ## Real setup
 
-**Host (Windows)** — install Tailscale and join the tailnet, install
-Python 3.12, run the Relay on port 8000, run the Panel, check
-`http://<tailscale-ip>:8000/health` returns 200.
+**Host (Windows)** — install Tailscale and Python 3.12, then follow the
+[Windows logon setup](QUICKSTART.md#windows-host-tự-chạy-relay--panel-khi-đăng-nhập)
+to bind Relay to the host's Tailscale IP and start Relay + Panel.
 
 **Each Muse machine (VM/Linux)** — install Python 3.12 +
 `websockets==17.4`, install Tailscale and join the same tailnet, then:
@@ -95,8 +95,9 @@ localhost.
   paths and `..` escapes are rejected with `FORBIDDEN`.
 - Relay refuses to bind `0.0.0.0` unless `RELAY_ALLOW_PUBLIC_BIND=1` is set
   explicitly (checked in both `relay/config.py` and `relay/main.py`).
-- Relay state lives only in RAM — a restart clears rooms, history and
-  sessions.
+- Relay stores account token hashes, rooms and bounded message history in
+  a gitignored state file. Pair codes, live sessions and Panel roots expire
+  on restart.
 
 ## Automation
 
@@ -120,8 +121,8 @@ Use `daemon status --json` for machine-readable status.
 `hooks/recover-daemon.sh` disables both hooks around this command and always
 re-enables them. Login failures retry indefinitely with exponential backoff
 from 1 to 60 seconds. For `APP_OFFLINE`, bring the host Panel back online.
-If the Relay restarted and the room is gone, login succeeds without joining;
-restart reports a readiness timeout until you join a new room.
+After a Relay restart, the running daemon logs in with its saved token
+and rejoins its saved room automatically once the Panel is online.
 
 ### Windows service groundwork (manual setup)
 
