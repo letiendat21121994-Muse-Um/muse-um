@@ -100,19 +100,23 @@ def _backup_v1(path: Path) -> None:
             return
         source.seek(0)
         backup = path.with_name(f"{path.name}.v1.bak")
-        try:
-            fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
+        if backup.exists():
             return
+        temp_path = None
         try:
-            with os.fdopen(fd, "wb") as destination:
+            with NamedTemporaryFile(mode="wb", dir=path.parent,
+                                    prefix=f".{path.name}.backup.", suffix=".tmp",
+                                    delete=False) as destination:
+                temp_path = Path(destination.name)
                 shutil.copyfileobj(source, destination)
                 destination.flush()
                 os.fsync(destination.fileno())
-            _sync_parent(backup)
-        except OSError:
-            backup.unlink(missing_ok=True)
-            raise
+            if not backup.exists():
+                os.replace(temp_path, backup)
+                _sync_parent(backup)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
 
 def save(path: Path, accounts: dict, rooms: dict, audit: list) -> None:
