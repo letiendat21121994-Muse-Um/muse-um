@@ -10,29 +10,43 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 log = logging.getLogger(__name__)
+VERSION = 2
+ROLES = {"owner", "admin", "member"}
 
 
 class StateWriteError(OSError):
     pass
 
 
-def load(path: Path, history_limit: int) -> tuple[dict, dict]:
+def load(path: Path, history_limit: int) -> tuple[dict, dict, list]:
     try:
         with path.open(encoding="utf-8") as file:
             data = json.load(file)
     except FileNotFoundError:
-        return {}, {}
+        return {}, {}, []
     except ValueError as exc:
         raise ValueError("Invalid Relay state JSON") from exc
 
     try:
-        if data["version"] != 1:
+        version = data["version"]
+        if version not in (1, VERSION):
             raise ValueError
         accounts = data["accounts"]
         rooms = data["rooms"]
+        audit = data["audit"] if version == VERSION else []
+        if not isinstance(audit, list):
+            raise ValueError
         for account in accounts.values():
-            if (set(account) != {"name", "token_hashes"}
+            if version == 1:
+                if set(account) != {"name", "token_hashes"}:
+                    raise ValueError
+                account.update(role="member", revoked=not account["token_hashes"], created_at=None)
+            if (set(account) != {"name", "token_hashes", "role", "revoked", "created_at"}
                     or not isinstance(account["name"], str)
+                    or account["role"] not in ROLES
+                    or not isinstance(account["revoked"], bool)
+                    or (account["created_at"] is not None
+                        and type(account["created_at"]) not in (int, float))
                     or not isinstance(account["token_hashes"], list)
                     or not all(re.fullmatch(r"[0-9a-f]{64}", digest)
                                for digest in account["token_hashes"])):
@@ -46,18 +60,33 @@ def load(path: Path, history_limit: int) -> tuple[dict, dict]:
                                for message in room["messages"])):
                 raise ValueError
             room["members"] = set(room["members"])
+            if version == 1:
+                for seq, message in enumerate(room["messages"], 1):
+                    message["seq"] = seq
+                room.update(last_seq=len(room["messages"]), acks={}, idempotency={})
+            if (type(room["last_seq"]) is not int or room["last_seq"] < 0
+                    or not isinstance(room["acks"], dict)
+                    or not isinstance(room["idempotency"], dict)
+                    or any(type(seq) is not int or not 0 <= seq <= room["last_seq"]
+                           for seq in room["acks"].values())
+                    or [m["seq"] for m in room["messages"]] != list(range(
+                        room["last_seq"] - len(room["messages"]) + 1, room["last_seq"] + 1))):
+                raise ValueError
             room["messages"] = room["messages"][-history_limit:]
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise ValueError("Invalid or unsupported Relay state format") from exc
-    return accounts, rooms
+    if version == 1:
+        save(path, accounts, rooms, audit)
+    return accounts, rooms, audit
 
 
-def save(path: Path, accounts: dict, rooms: dict) -> None:
+def save(path: Path, accounts: dict, rooms: dict, audit: list) -> None:
     data = {
-        "version": 1,
+        "version": VERSION,
         "accounts": accounts,
         "rooms": {room_id: {**room, "members": sorted(room["members"])}
                   for room_id, room in rooms.items()},
+        "audit": audit,
     }
     temp_path = None
     try:

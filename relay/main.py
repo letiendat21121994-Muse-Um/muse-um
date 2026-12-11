@@ -146,7 +146,7 @@ class RelayState:
     def __init__(self, config: RelayConfig) -> None:
         self.state_file = config.state_file
         self.history_limit = config.history_limit
-        self.accounts, self.rooms = storage.load(self.state_file, self.history_limit)
+        self.accounts, self.rooms, self.audit = storage.load(self.state_file, self.history_limit)
         self.pair_codes: dict[str, dict] = {}     # code -> {account_id, expires_at, used}
         self.sessions: dict[str, dict] = {}       # session_id -> {"account_id"}
         self.panel_ws = None                      # at most one Panel connection
@@ -158,27 +158,41 @@ class RelayState:
         self.connections: set = set()             # all live WS connections
         self.conn_meta: dict = {}                 # ws -> per-connection state
 
-    def put_account(self, account_id: str, account: dict) -> None:
-        accounts = self.accounts | {account_id: account}
-        storage.save(self.state_file, accounts, self.rooms)
-        self.accounts = accounts
+    def commit(self, *, accounts=None, rooms=None, event=None) -> None:
+        accounts = self.accounts if accounts is None else accounts
+        rooms = self.rooms if rooms is None else rooms
+        audit = self.audit if event is None else [*self.audit, {**event, "ts": time.time()}]
+        storage.save(self.state_file, accounts, rooms, audit)
+        self.accounts, self.rooms, self.audit = accounts, rooms, audit
 
-    def put_room(self, room_id: str, room: dict) -> None:
-        rooms = self.rooms | {room_id: room}
-        storage.save(self.state_file, self.accounts, rooms)
-        self.rooms = rooms
+    def put_account(self, account_id: str, account: dict, *, event=None) -> None:
+        self.commit(accounts=self.accounts | {account_id: account}, event=event)
 
-    def add_member(self, room_id: str, account_id: str) -> dict:
+    def put_room(self, room_id: str, room: dict, *, event=None) -> None:
+        self.commit(rooms=self.rooms | {room_id: room}, event=event)
+
+    def add_member(self, room_id: str, account_id: str, *, event=None) -> dict:
         room = self.rooms[room_id]
         if account_id not in room["members"]:
             room = {**room, "members": room["members"] | {account_id}}
-            self.put_room(room_id, room)
+            self.put_room(room_id, room, event=event)
         return room
 
-    def append_message(self, room_id: str, message: dict) -> None:
+    def append_message(self, room_id: str, message: dict, key=None) -> dict:
         room = self.rooms[room_id]
+        seq = room["last_seq"] + 1
+        message = {**message, "seq": seq}
+        index = room["idempotency"]
+        if key is not None:
+            account_id = message["author_account_id"]
+            entries = index.get(account_id, {})
+            record = {"id": message["id"], "seq": seq}
+            message["idempotency_key"] = key
+            index = index | {account_id: entries | {key: record}}
         messages = [*room["messages"], message][-self.history_limit:]
-        self.put_room(room_id, {**room, "messages": messages})
+        self.put_room(room_id, {**room, "messages": messages, "last_seq": seq,
+                               "idempotency": index})
+        return message
 
     @property
     def panel_online(self) -> bool:
@@ -192,6 +206,20 @@ def _members_list(state: RelayState, room: dict) -> list[dict]:
         account = state.accounts.get(account_id)
         out.append({"account_id": account_id, "name": account["name"] if account else ""})
     return out
+
+
+def _account(name: str, token: str, role: str = "member") -> dict:
+    return {"name": name, "token_hashes": [_token_hash(token)], "role": role,
+            "revoked": False, "created_at": time.time()}
+
+
+def _room(name: str, members: set[str]) -> dict:
+    return {"name": name, "members": members, "messages": [], "last_seq": 0,
+            "acks": {}, "idempotency": {}}
+
+
+def _event(action: str, actor: str | None, **target: str) -> dict:
+    return {"action": action, "actor_account_id": actor, **target}
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +406,8 @@ def _handle_http(state: RelayState, connection, request: Request) -> Response:
             return _json_response(400, {"error": "name is required"})
         account_id = _new_account_id()
         token = _new_token()
-        state.put_account(account_id, {"name": name.strip(), "token_hashes": [_token_hash(token)]})
+        state.put_account(account_id, _account(name.strip(), token),
+                          event=_event("create_account", None, account_id=account_id))
         log.info("account created %s name=%r", _short(account_id), name.strip())
         return _json_response(200, {
             "account_id": account_id, "name": name.strip(), "token": token})
@@ -391,6 +420,7 @@ def _handle_http(state: RelayState, connection, request: Request) -> Response:
         code = _new_pair_code()
         while code in state.pair_codes:  # vanishingly unlikely; stay unique
             code = _new_pair_code()
+        state.commit(event=_event("create_pair_code", None, account_id=account_id))
         state.pair_codes[code] = {
             "account_id": account_id,
             "expires_at": time.time() + PAIR_TTL_SECONDS,
@@ -428,11 +458,8 @@ def _handle_http(state: RelayState, connection, request: Request) -> Response:
             if member_id not in state.accounts:
                 return _json_response(404, {"error": f"account not found: {_short(member_id)}"})
         room_id = _new_room_id()
-        state.put_room(room_id, {
-            "name": name.strip() if isinstance(name, str) and name.strip() else "Room",
-            "members": set(member_ids),
-            "messages": [],
-        })
+        state.put_room(room_id, _room((name or "").strip() or "Room", set(member_ids)),
+                       event=_event("create_room", None, room_id=room_id))
         log.info("room created %s", _short(room_id))
         return _json_response(200, {"room_id": room_id})
 
@@ -445,7 +472,8 @@ def _handle_http(state: RelayState, connection, request: Request) -> Response:
         account_id = param("account_id")
         if not isinstance(account_id, str) or account_id not in state.accounts:
             return _json_response(404, {"error": "account not found"})
-        state.add_member(room_id, account_id)
+        state.add_member(room_id, account_id,
+                         event=_event("invite", None, room_id=room_id, account_id=account_id))
         return _json_response(200, {"ok": True})
 
     # -- GET /api/status (never root_id or any token) -------------------------
@@ -576,7 +604,8 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         if isinstance(token, str):
             digest = _token_hash(token)
             for aid, acc in state.accounts.items():
-                if any(hmac.compare_digest(saved, digest) for saved in acc["token_hashes"]):
+                if not acc["revoked"] and any(
+                        hmac.compare_digest(saved, digest) for saved in acc["token_hashes"]):
                     account_id, account = aid, acc
                     break
         if account is None:
@@ -660,7 +689,9 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         session_id = meta["session_id"]
         account_id = meta["account_id"]
         if account_id is not None and account_id in state.accounts:
-            state.put_account(account_id, {**state.accounts[account_id], "token_hashes": []})
+            state.put_account(account_id, {**state.accounts[account_id], "token_hashes": [],
+                                           "revoked": True},
+                              event=_event("revoke_account", account_id, account_id=account_id))
         if session_id is not None:
             state.sessions.pop(session_id, None)
         meta["session_id"] = None
@@ -682,11 +713,8 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
             await _send_error(ws, req_id, "BAD_MESSAGE", "name must be a string")
             return
         room_id = _new_room_id()
-        state.put_room(room_id, {
-            "name": name.strip() if isinstance(name, str) and name.strip() else "Room",
-            "members": {account_id},
-            "messages": [],
-        })
+        state.put_room(room_id, _room((name or "").strip() or "Room", {account_id}),
+                       event=_event("create_room", account_id, room_id=room_id))
         meta["joined"].add(room_id)
         log.info("room created %s by %s", _short(room_id), _short(account_id))
         await _send_result(ws, req_id, "room_create_result", room_id=room_id)
@@ -703,7 +731,9 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         if not isinstance(target, str) or target not in state.accounts:
             await _send_error(ws, req_id, "NOT_FOUND", "account not found")
             return
-        state.add_member(data["room_id"], target)
+        state.add_member(data["room_id"], target,
+                         event=_event("invite", account_id, room_id=data["room_id"],
+                                      account_id=target))
         await _send_result(ws, req_id, "room_invite_result", ok=True)
         return
 
@@ -746,7 +776,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
             "reply_to": None,
             "ts": time.time(),
         }
-        state.append_message(room_id, message)
+        message = state.append_message(room_id, message)
         await _send_result(ws, req_id, "room_post_result", message_id=message["id"])
         await _broadcast(state, room_id, message)
         return
@@ -781,7 +811,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
             "reply_to": reply_to,
             "ts": time.time(),
         }
-        state.append_message(room_id, message)
+        message = state.append_message(room_id, message)
         await _send_result(ws, req_id, "room_reply_result", message_id=message["id"])
         await _broadcast(state, room_id, message)
         return

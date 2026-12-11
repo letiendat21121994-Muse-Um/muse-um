@@ -1138,6 +1138,11 @@ print(json.dumps(checks))
         code_http, pending_pair = http_json("POST", "/api/pair",
                                             {"account_id": acc_a["account_id"]})
         state_text = relay_state_path.read_text(encoding="utf-8")
+        snapshot = json.loads(state_text)
+        step("Relay persists increasing sequences independently of history retention",
+             snapshot["version"] == 2 and [m["seq"] for m in retained] == list(range(2, 8))
+             and snapshot["rooms"][room_id]["last_seq"] == 7
+             and any(event["action"] == "create_pair_code" for event in snapshot["audit"]))
         if not step("Relay state uses token hashes and excludes unused pair codes",
                     code_http == 200 and pending_pair.get("expires_in") == 300
                     and pending_pair.get("code") not in state_text

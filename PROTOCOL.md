@@ -67,6 +67,15 @@ before a success response; failed writes return `STATE_UNAVAILABLE` (HTTP
 newest `RELAY_HISTORY_LIMIT` messages (default 500), in chronological order.
 Pair codes, live sessions and Panel roots are not persisted.
 
+Snapshot version 2 adds `role` (`owner`, `admin`, `member`), `revoked`
+and `created_at` (epoch seconds or null) to accounts. Version 1 accounts
+migrate as members with their existing tokens. Each room tracks
+`last_seq`, a monotonically increasing counter not affected by trimming,
+and the per-account `acks` and `idempotency` indexes. Migration numbers
+retained messages from 1 in chronological order. The append-only
+`audit` list includes action, actor/target IDs and timestamp, never
+tokens or pair codes. Legacy anonymous HTTP administration has no actor ID.
+
 ## 4. Client → Relay messages
 
 | type | fields | result |
