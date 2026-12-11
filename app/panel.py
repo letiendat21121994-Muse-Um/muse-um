@@ -755,10 +755,15 @@ async def main_async() -> int:
 
     backoff = 1.0
     ever_connected = False
+    panel_key = os.environ.get("RELAY_PANEL_KEY")
+    if not panel_key:
+        log.error("RELAY_PANEL_KEY is required")
+        return 2
     while True:
         try:
             async with websockets.connect(ws_url,
-                                          max_size=MAX_FRAME) as ws:
+                                          max_size=MAX_FRAME,
+                                          additional_headers={"X-Muse-Panel": panel_key}) as ws:
                 session = PanelSession(ws, sandbox, name)
                 await session.hello()
                 if ever_connected:

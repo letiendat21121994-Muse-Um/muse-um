@@ -202,10 +202,14 @@ class Daemon:
                 retry_delay = delay
                 self.write_status()
                 # Block until the connection drops or we are stopping.
+                next_ping = asyncio.get_running_loop().time() + 30
                 while not self._stop.is_set():
                     await asyncio.sleep(1)
                     if self.client.ws is None or self.client.ws.close_code is not None:
                         break
+                    if asyncio.get_running_loop().time() >= next_ping:
+                        await self.client.ping()
+                        next_ping = asyncio.get_running_loop().time() + 30
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

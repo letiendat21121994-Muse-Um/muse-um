@@ -100,6 +100,9 @@ class RelayClient:
 
     async def connect(self) -> None:
         kwargs: dict = {"max_size": MAX_FRAME_SIZE}
+        invoke_key = os.environ.get("RELAY_INVOKE_KEY")
+        if invoke_key:
+            kwargs["additional_headers"] = {"X-Muse-Invoke": invoke_key}
         proxy_override = os.environ.get(PROXY_ENV, "").strip()
         if proxy_override:
             kwargs["proxy"] = proxy_override
