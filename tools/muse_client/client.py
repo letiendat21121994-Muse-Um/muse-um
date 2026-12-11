@@ -227,26 +227,40 @@ class RelayClient:
             )
         return msg
 
-    async def send_message(self, msg_type: str, **fields) -> str:
-        """Send a message without waiting for a reply. Returns its id."""
+    async def upload(self, frames, timeout: float) -> dict:
+        """Stream upload frames while listening for errors and the final result."""
         if self.ws is None:
             raise RelayError("APP_OFFLINE", "not connected to the Relay")
-        req_id = "req_" + secrets.token_hex(8)
-        await self.ws.send(json.dumps({"type": msg_type, "id": req_id, **fields}))
-        return req_id
-
-    async def wait_invoke_result(self, timeout: float = 120.0) -> dict:
-        """Wait for the next ``invoke_result`` (chunked-upload replies)."""
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._invoke_waiters.append(fut)
+        request_ids = []
+
+        async def send_frames():
+            for frame in frames:
+                if fut.done():
+                    return
+                req_id = "req_" + secrets.token_hex(8)
+                request_ids.append(req_id)
+                self._pending[req_id] = fut
+                await self.ws.send(json.dumps({"id": req_id, **frame}))
+                await asyncio.sleep(0)
+
+        sender = asyncio.create_task(send_frames())
         try:
-            msg = await asyncio.wait_for(fut, timeout=timeout)
+            async with asyncio.timeout(timeout):
+                await asyncio.wait((sender, fut), return_when=asyncio.FIRST_COMPLETED)
+                if sender.done() and not fut.done():
+                    sender.result()
+                msg = await fut
         except asyncio.TimeoutError as exc:
-            if fut in self._invoke_waiters:
-                self._invoke_waiters.remove(fut)
             raise RelayError(
-                "APP_OFFLINE", "timed out waiting for invoke_result"
+                "APP_OFFLINE", "timed out waiting for chunked upload result"
             ) from exc
+        finally:
+            for req_id in request_ids:
+                self._pending.pop(req_id, None)
+            fut.cancel()
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
         if msg.get("type") == "error":
             raise RelayError(
                 str(msg.get("code", "BAD_MESSAGE")), str(msg.get("message", ""))

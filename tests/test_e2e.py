@@ -1290,6 +1290,12 @@ print(json.dumps(checks))
             step("daemon connects and drops saved room when Relay denies membership",
                  paired.returncode == started.returncode == 0 and bool(connected)
                  and saved.get("room_id") is None and saved.get("last_room_id") is None)
+            denied_upload = run_client(
+                denied_state, "invoke", "--tool", "write_file",
+                "--args", '{"path":"denied.bin","mode":"create"}',
+                "--chunked-file", str(denied_session), timeout=8)
+            step("chunked upload reports Relay denial immediately",
+                 denied_upload.returncode != 0 and "FORBIDDEN" in denied_upload.stderr)
         finally:
             run_client(denied_state, "daemon", "stop")
 
