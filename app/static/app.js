@@ -36,9 +36,9 @@ function showLogin() {
   for (const id of ["workspace", "admin", "logout"]) $(id).hidden = true;
   $("login").hidden = false;
 }
-function options(select, items, key) {
+function options(select, items, key, label = item => item.name) {
   const previous = select.value;
-  select.replaceChildren(...items.map(item => new Option(item.name, item[key])));
+  select.replaceChildren(...items.map(item => new Option(label(item), item[key])));
   if (items.some(item => item[key] === previous)) select.value = previous;
 }
 function reply(message) {
@@ -121,7 +121,11 @@ async function refreshInviteRooms() {
 }
 async function refreshAccounts() {
   const accounts = await api("accounts");
-  for (const form of ["pair", "invite", "revoke"]) options($(form).elements.account_id, accounts, "account_id");
+  const roles = {owner: "Chủ sở hữu", admin: "Quản trị viên", member: "Thành viên"};
+  const label = account => account.name + " · " + account.account_id + " · " + roles[account.role];
+  for (const form of ["pair", "invite", "revoke"]) {
+    options($(form).elements.account_id, accounts, "account_id", label);
+  }
 }
 async function enter() {
   me = await api("session");
