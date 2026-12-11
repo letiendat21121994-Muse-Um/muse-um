@@ -97,6 +97,9 @@ async function refreshRooms() {
   options($("rooms"), await api("rooms"), "room_id");
   await selectRoom();
 }
+async function refreshInviteRooms() {
+  options($("invite").elements.room_id, await api("rooms?scope=all"), "room_id");
+}
 async function refreshAccounts() {
   const accounts = await api("accounts");
   for (const form of ["pair", "invite", "revoke"]) options($(form).elements.account_id, accounts, "account_id");
@@ -109,7 +112,7 @@ async function enter() {
   $("admin").hidden = me.role === "member";
   $("account").elements.role.options[1].hidden = me.role !== "owner";
   await refreshRooms();
-  if (!$("admin").hidden) await refreshAccounts();
+  if (!$("admin").hidden) await Promise.all([refreshAccounts(), refreshInviteRooms()]);
   clearInterval(timer);
   timer = setInterval(() => report(loadMessages()), 3000);
 }
@@ -157,12 +160,11 @@ submit("pair", async fields => {
 submit("create", async fields => {
   await api("rooms", fields);
   $("create").reset();
-  await refreshRooms();
+  await Promise.all([refreshRooms(), refreshInviteRooms()]);
 });
-submit("invite", async fields => {
-  if (!room) throw Error("Hãy chọn phòng trước.");
-  await api("rooms/" + room + "/invite", fields);
-  await selectRoom();
+submit("invite", async ({room_id, account_id}) => {
+  await api("rooms/" + room_id + "/invite", {account_id});
+  if (account_id === me.account_id || room_id === room) await refreshRooms();
 });
 submit("revoke", async fields => {
   await api("revoke", fields);

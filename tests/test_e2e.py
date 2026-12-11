@@ -1274,6 +1274,16 @@ print(json.dumps(checks))
         step("member cannot perform administrative mutations",
              all(http_json("POST", path, {}, authenticated=False, headers=member_headers)[0] == 403
                  for path in admin_endpoints))
+        _, owner_rooms = http_json("GET", "/api/rooms")
+        all_status, all_rooms = http_json("GET", "/api/rooms?scope=all")
+        step("only administrators can list all rooms and invite themselves into a pre-existing room",
+             http_json("GET", "/api/rooms?scope=all", authenticated=False)[0] == 401
+             and http_json("GET", "/api/rooms?scope=all", authenticated=False, headers=member_headers)[0] == 403
+             and all_status == 200 and room_id in {entry["room_id"] for entry in all_rooms}
+             and room_id not in {entry["room_id"] for entry in owner_rooms}
+             and http_json("POST", f"/api/rooms/{room_id}/invite",
+                           {"account_id": accounts_before[0]["account_id"]})[0] == 200
+             and room_id in {entry["room_id"] for entry in http_json("GET", "/api/rooms")[1]})
         _, denied = asyncio.run(ws_login_and_invoke(revived, "", "read_file", {}))
         step("member cannot invoke even with private capability", denied.get("code") == "FORBIDDEN")
 

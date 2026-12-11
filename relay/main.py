@@ -555,7 +555,7 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
     role = state.accounts[actor]["role"]
     room_action = re.fullmatch(r"/api/rooms/([^/]+)/(messages|ack|members)", path)
     admin_path = (path in {"/api/accounts", "/api/pair", "/api/revoke", "/api/tokens"}
-                  or (path == "/api/rooms" and method == "POST")
+                  or (path == "/api/rooms" and (method == "POST" or param("scope") == "all"))
                   or (path.startswith("/api/rooms/") and path.endswith("/invite")))
     if admin_path and role not in auth.ADMIN_ROLES:
         return _json_response(403, {"error": "administrator required"})
@@ -644,6 +644,9 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
 
     # -- GET /api/rooms ------------------------------------------------------
     if path == "/api/rooms" and method == "GET":
+        if param("scope") == "all":
+            return _json_response(200, [{"room_id": room_id, "name": room["name"]}
+                                        for room_id, room in state.rooms.items()])
         return _json_response(200, [
             {
                 "room_id": room_id,

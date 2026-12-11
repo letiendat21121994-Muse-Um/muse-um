@@ -25,7 +25,7 @@
    <select name="role"><option value="member">Thành viên</option><option value="admin" hidden>Quản trị viên</option></select></label><button>Tạo tài khoản</button></form>
   <form id="pair"><label>Tài khoản <select name="account_id" required></select></label><button>Tạo mã pair</button></form>
   <form id="create"><label>Tên phòng <input name="name" required maxlength="100"></label><button>Tạo phòng</button></form>
-  <form id="invite"><label>Tài khoản cần mời vào phòng đang chọn <select name="account_id" required></select></label><button>Mời thành viên</button></form>
+  <form id="invite"><label>Phòng cần mời <select name="room_id" required></select></label><label>Tài khoản cần mời <select name="account_id" required></select></label><button>Mời thành viên</button></form>
   <form id="revoke"><label>Tài khoản cần thu hồi <select name="account_id" required></select></label><button>Thu hồi quyền đăng nhập</button></form>
   <p id="one-time" role="status"></p><button id="clear-secret" hidden>Ẩn mã hoặc token</button>
 </details>
