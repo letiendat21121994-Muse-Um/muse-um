@@ -131,6 +131,10 @@ def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
+def _token_id(digest: str) -> str:
+    return _token_hash(digest)[:32]
+
+
 def _short(value: str, keep: int = 12) -> str:
     """Masked id for logs, e.g. ``acc_d1b23e…`` (never a full secret)."""
     if not isinstance(value, str):
@@ -147,6 +151,7 @@ class RelayState:
         self.state_file = config.state_file
         self.history_limit = config.history_limit
         self.audit_limit = config.audit_limit
+        self.max_tokens = config.max_tokens
         self.accounts, self.rooms, self.audit = storage.load(self.state_file, self.history_limit)
         self.audit = self.audit[-self.audit_limit:]
         self.pair_codes: dict[str, dict] = {}     # code -> {account_id, expires_at, used}
@@ -169,6 +174,14 @@ class RelayState:
 
     def put_account(self, account_id: str, account: dict, *, event=None) -> None:
         self.commit(accounts=self.accounts | {account_id: account}, event=event)
+
+    def issue_pair_token(self, account_id: str) -> str:
+        account = self.accounts[account_id]
+        token = _new_token()
+        hashes = [] if account["revoked"] else account["token_hashes"]
+        self.put_account(account_id, {**account, "revoked": False,
+                                      "token_hashes": [*hashes, _token_hash(token)][-self.max_tokens:]})
+        return token
 
     def put_room(self, room_id: str, room: dict, *, event=None) -> None:
         self.commit(rooms=self.rooms | {room_id: room}, event=event)
@@ -522,7 +535,7 @@ async def _broadcast(state: RelayState, room_id: str, message: dict) -> None:
     text = json.dumps({"type": "room_message", "room_id": room_id, "message": message})
     targets = [
         ws for ws in list(state.connections)
-        if room_id in state.conn_meta.get(ws, {}).get("joined", set())
+        if room_id in state.conn_meta[ws]["joined"] and _require_session(state, state.conn_meta[ws])
     ]
     if targets:
         await asyncio.gather(*[_send(ws, text) for ws in targets],
@@ -553,10 +566,10 @@ async def _invoke_timeout(state: RelayState, invoke_id: str) -> None:
                           "BAD_MESSAGE", "invoke timed out")
 
 
-def _require_session(ws, meta: dict, req_id):
-    if meta["account_id"] is None:
-        return False
-    return True
+def _require_session(state, meta: dict):
+    account = state.accounts.get(meta["account_id"])
+    return bool(account and not account["revoked"] and any(
+        _token_id(digest) == meta.get("token_id") for digest in account["token_hashes"]))
 
 
 async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
@@ -580,11 +593,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         if account is None:
             await _send_error(ws, req_id, "BAD_MESSAGE", "account not found")
             return
-        token = _new_token()
-        state.put_account(account_id, {
-            **account, "revoked": False,
-            "token_hashes": [*account["token_hashes"], _token_hash(token)],
-        })
+        token = state.issue_pair_token(account_id)
         entry["used"] = True
         await _send_result(ws, req_id, "pair_result",
                            account_id=account_id,
@@ -615,6 +624,8 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         state.sessions[session_id] = {"account_id": account_id}
         meta["session_id"] = session_id
         meta["account_id"] = account_id
+        meta["token_id"] = _token_id(digest)
+        meta["joined"] = set()
         log.info("login %s", _short(account_id))
         await _send_result(ws, req_id, "login_result",
                            session_id=session_id,
@@ -688,7 +699,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
     if msg_type == "close":
         session_id = meta["session_id"]
         account_id = meta["account_id"]
-        if account_id is not None and account_id in state.accounts:
+        if _require_session(state, meta):
             state.put_account(account_id, {**state.accounts[account_id], "token_hashes": [],
                                            "revoked": True},
                               event=_event("revoke_account", account_id, account_id=account_id))
@@ -701,7 +712,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         return
 
     # -- Everything below needs a logged-in session --------------------------
-    if not _require_session(ws, meta, req_id):
+    if not _require_session(state, meta):
         await _send_error(ws, req_id, "AUTH_REQUIRED", "login required")
         return
     account_id = meta["account_id"]

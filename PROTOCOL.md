@@ -79,11 +79,17 @@ retained messages from 1 in chronological order. The append-only
 tokens or pair codes. It retains the latest `RELAY_AUDIT_LIMIT` events
 (default 5000). Legacy anonymous HTTP administration has no actor ID.
 
+Pairing issues a fresh token and can recover an account after `close`.
+The latest `RELAY_MAX_TOKENS_PER_ACCOUNT` tokens (default 5) stay valid;
+the oldest is revoked on overflow. Internally each token has a stable
+ID derived separately from its hash, allowing a token to be identified
+without exposing the credential or its stored hash.
+
 ## 4. Client → Relay messages
 
 | type | fields | result |
 |---|---|---|
-| `pair` | `code` | `{account_id, account_name, token}` — code is one-time, 5 min expiry; invalid/expired/used → `BAD_MESSAGE`. Redeeming a code issues a fresh token without invalidating previously issued tokens for that account. |
+| `pair` | `code` | `{account_id, account_name, token}` — code is one-time, 5 min expiry; invalid/expired/used → `BAD_MESSAGE`. Redeeming a code issues a fresh token; older tokens are subject to the account cap above. |
 | `login` | `token`, `via_account_login` (bool) | `{session_id, account_id, account_name, via_account_login}`. Requires Panel online, else `APP_OFFLINE`. Unknown token → `AUTH_REQUIRED`. |
 | `room_create` | `name` (optional) | `{room_id}` |
 | `room_invite` | `room_id`, `account_id` | `{ok: true}` — `NOT_FOUND` if room/account unknown. |
