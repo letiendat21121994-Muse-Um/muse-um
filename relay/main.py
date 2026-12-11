@@ -281,9 +281,12 @@ def _peer(connection):
     return (connection.remote_address or ("unknown",))[0]
 
 
-def _cursor(room, account_id, since_seq, limit):
-    messages = [m for m in room["messages"] if m["seq"] > since_seq][:limit]
-    return {"messages": messages, "next_seq": messages[-1]["seq"] if messages else since_seq,
+def _cursor(room, account_id, since_seq, limit, *, before_seq=None):
+    if since_seq is not None:
+        messages = [m for m in room["messages"] if m["seq"] > since_seq][:limit]
+    else:
+        messages = [m for m in room["messages"] if before_seq is None or m["seq"] < before_seq][-limit:]
+    return {"messages": messages, "next_seq": messages[-1]["seq"] if messages else (since_seq or 0),
             "last_seq": room["last_seq"], "ack_seq": room["acks"].get(account_id, 0),
             "first_seq": room["messages"][0]["seq"] if room["messages"] else 1}
 
@@ -569,11 +572,25 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
             return _json_response(404, {"error": "room not found"})
         try:
             if (action, method) == ("messages", "GET"):
-                since = int(param("since_seq") or 0)
+                since_value, before_value = param("since_seq"), param("before_seq")
+                since = int(since_value) if since_value is not None else None
+                before = int(before_value) if before_value is not None else None
                 limit = int(param("limit") or 50)
-                if not 0 <= since <= room["last_seq"] or not 1 <= limit <= 100:
+                if (not 1 <= limit <= 100
+                        or (since is not None and not 0 <= since <= room["last_seq"])
+                        or (before is not None and not 1 <= before <= room["last_seq"] + 1)
+                        or (since is not None and before is not None)):
                     raise ValueError("invalid cursor or limit")
-                return _json_response(200, _cursor(room, actor, since, limit))
+                page = _cursor(room, actor, since, limit, before_seq=before)
+                parents = {message["id"]: message for message in room["messages"]}
+                for message in page["messages"]:
+                    parent = parents.get(message.get("reply_to"))
+                    if parent:
+                        page.setdefault("reply_context", {})[parent["id"]] = {
+                            "author_name": parent["author_name"], "seq": parent["seq"],
+                            "text": parent["text"][:121],
+                        }
+                return _json_response(200, page)
             if (action, method) == ("messages", "POST"):
                 if not isinstance(body.get("idempotency_key"), str):
                     raise ValueError("idempotency_key is required")

@@ -189,13 +189,17 @@ concatenate, verify SHA-256 client-side.
 - `GET /api/accounts` → `[{account_id, name, role, revoked}]` (never tokens).
 - `POST /api/pair` `{account_id}` → `{code, expires_in: 300}`.
 - `GET /api/rooms` lists rooms the requesting account belongs to.
+  Owner/admin may use `?scope=all` to list all room IDs and names for invitations.
 - `POST /api/rooms` `{name, member_ids?}` → `{room_id}`.
 - `POST /api/rooms/<room_id>/invite` `{account_id}` → `{ok:true}`.
 - `POST /api/revoke` accepts `{account_id, token_id?}`. List token IDs
   with `GET /api/tokens?account_id=...` (never returns tokens or hashes).
 - Members of a room may read `GET /api/rooms/<id>/members` and
-  `GET /api/rooms/<id>/messages?since_seq=0&limit=50`. The message page
-  includes `first_seq`, `next_seq`, `last_seq`, and `ack_seq`.
+  `GET /api/rooms/<id>/messages` (latest page). Use exclusive
+  `before_seq` for older pages or exclusive `since_seq` for new messages;
+  `limit` defaults to 50. Messages within a page are in ascending order.
+  The page includes `first_seq`, `next_seq`, `last_seq`, `ack_seq`, and
+  `reply_context` when a reply's parent is still retained.
   `POST /api/rooms/<id>/ack` with `{seq}` advances the persisted ack.
   `POST /api/rooms/<id>/messages` with `{text, reply_to?, idempotency_key}`
   returns `{id, seq}` and does not duplicate a retry with the same key.

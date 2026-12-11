@@ -1372,6 +1372,10 @@ print(json.dumps(checks))
 
         messages_path = f"/api/rooms/{room_id}/messages"
         before = asyncio.run(ws_room_history(acc_a["token"], room_id))[-1]["seq"]
+        def history_page(query):
+            return http_json("GET", messages_path + query, authenticated=False, headers=browser)
+
+        latest_status, latest = history_page("?limit=2")
         payload = {"text": "web post after restart", "idempotency_key": "web-e2e-retry",
                    "reply_to": retained[-1]["id"]}
         created = http_json("POST", messages_path, payload, authenticated=False, headers=browser)
@@ -1382,6 +1386,18 @@ print(json.dumps(checks))
              created[0] == retry[0] == status == 200 and created[1]["id"] == retry[1]["id"]
              and page["next_seq"] == before + 1 and len(page["messages"]) == 1
              and page["messages"][0]["reply_to"] == retained[-1]["id"])
+        older_status, older = history_page(f"?before_seq={latest['messages'][0]['seq']}&limit=2")
+        oldest_status, oldest_page = history_page(f"?before_seq={older['messages'][0]['seq']}&limit=2")
+        step("web history opens newest, pages backward to the retained boundary, and polls independently",
+             latest_status == older_status == oldest_status == status == 200
+             and [message["seq"] for message in latest["messages"]] == [before - 1, before]
+             and [message["seq"] for message in older["messages"]] == [before - 3, before - 2]
+             and oldest_page["messages"][0]["seq"] == oldest_page["first_seq"]
+             and [message["seq"] for message in page["messages"]] == [latest["next_seq"] + 1]
+             and history_page("?before_seq=6&since_seq=0")[0] == 400)
+        step("web history includes the reply parent context when the parent is outside the poll page",
+             page.get("reply_context", {}).get(retained[-1]["id"], {}).get("author_name")
+             == retained[-1]["author_name"])
         ack = http_json("POST", f"/api/rooms/{room_id}/ack", {"seq": before + 1},
                         authenticated=False, headers=browser)
         step("room acknowledgment is persisted", ack == (200, {"ack_seq": before + 1})

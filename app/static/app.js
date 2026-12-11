@@ -1,6 +1,6 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
-let me, room, cursor = 0, replyTo, pending, generation = 0, loading = false;
+let me, room, newest, oldest, replyTo, pending, generation = 0, loading;
 let timer;
 const historyById = new Map();
 
@@ -46,7 +46,7 @@ function reply(message) {
   $("reply").textContent = message ? "Trả lời " + message.author_name + " · #" + message.seq : "";
   $("cancel").hidden = !message;
 }
-function addMessage(message) {
+function renderMessage(message, replyContext) {
   const li = document.createElement("li");
   const name = document.createElement("strong");
   name.textContent = message.author_name + " · #" + message.seq;
@@ -58,7 +58,7 @@ function addMessage(message) {
   li.append(name);
   if (message.reply_to) {
     const quote = document.createElement("blockquote");
-    const parent = historyById.get(message.reply_to);
+    const parent = historyById.get(message.reply_to) || replyContext?.[message.reply_to];
     const excerpt = parent?.text.trim().replace(/\s+/g, " ");
     quote.textContent = parent
       ? parent.author_name + " · #" + parent.seq + ": " + excerpt.slice(0, 120) + (excerpt.length > 120 ? "…" : "")
@@ -66,24 +66,33 @@ function addMessage(message) {
     li.append(quote);
   }
   li.append(text, button);
-  $("messages").append(li);
   historyById.set(message.id, message);
+  return li;
 }
-async function loadMessages() {
-  if (!room || loading) return;
+async function loadMessages(direction = "newer") {
+  if (!room || loading === generation || (direction === "older" && oldest === undefined)) return;
   const version = generation;
-  loading = true;
+  loading = version;
+  const initial = newest === undefined;
+  const path = "rooms/" + room;
+  const query = initial ? "" : direction === "older" ? "?before_seq=" + oldest : "?since_seq=" + newest;
   try {
-    const page = await api("rooms/" + room + "/messages?since_seq=" + cursor);
+    const page = await api(path + "/messages" + query);
     if (version !== generation) return;
-    if (!cursor && page.first_seq > 1) $("gap").textContent = "Một số tin cũ đã vượt giới hạn lưu.";
-    page.messages.forEach(addMessage);
-    cursor = page.next_seq;
-    $("more").hidden = cursor >= page.last_seq;
-    if (cursor > page.ack_seq) await api("rooms/" + room + "/ack", {seq: cursor});
+    if (page.first_seq > 1) $("gap").textContent = "Một số tin cũ đã vượt giới hạn lưu.";
+    const nodes = page.messages.map(message => renderMessage(message, page.reply_context));
+    if (direction === "older") {
+      $("messages").prepend(...nodes);
+      oldest = page.messages[0]?.seq ?? oldest;
+    } else {
+      $("messages").append(...nodes);
+      oldest ??= page.messages[0]?.seq;
+      newest = page.next_seq;
+    }
+    $("more").hidden = oldest === undefined || oldest <= page.first_seq;
+    if (direction !== "older" && newest > page.ack_seq) await api(path + "/ack", {seq: newest});
   } finally {
-    loading = false;
-    if (version !== generation && me) report(loadMessages());
+    if (loading === version) loading = undefined;
   }
 }
 async function selectRoom() {
@@ -95,7 +104,7 @@ async function selectRoom() {
   }
   room = selected;
   const version = ++generation;
-  cursor = 0;
+  newest = oldest = undefined;
   $("gap").textContent = "";
   $("messages").replaceChildren();
   historyById.clear();
@@ -195,7 +204,7 @@ submit("revoke", async fields => {
 });
 $("clear-secret").onclick = () => secret();
 $("rooms").onchange = () => report(selectRoom());
-$("more").onclick = () => report(loadMessages());
+$("more").onclick = () => report(loadMessages("older"));
 $("cancel").onclick = () => reply();
 $("logout").onclick = () => report(api("logout", {}).then(() => {
   showLogin();
