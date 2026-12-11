@@ -132,7 +132,8 @@ async function refreshRooms() {
   await selectRoom();
 }
 async function refreshInviteRooms() {
-  options($("invite").elements.room_id, await api("rooms?scope=all"), "room_id");
+  options($("invite").elements.room_id, await api("rooms?scope=all"), "room_id",
+    room => room.name + " · " + room.room_id);
 }
 async function refreshAccounts() {
   const accounts = await api("accounts");
