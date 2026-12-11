@@ -26,7 +26,8 @@ def load(path: Path, history_limit: int) -> tuple[dict, dict, list]:
     except FileNotFoundError:
         return {}, {}, []
     except ValueError as exc:
-        raise ValueError("Invalid Relay state JSON") from exc
+        raise ValueError(f"Invalid Relay state JSON: {path}. Restore a known-good backup "
+                         "or move the file aside to start empty.") from exc
 
     try:
         version = data["version"]
@@ -75,7 +76,8 @@ def load(path: Path, history_limit: int) -> tuple[dict, dict, list]:
                 raise ValueError
             room["messages"] = room["messages"][-history_limit:]
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
-        raise ValueError("Invalid or unsupported Relay state format") from exc
+        raise ValueError(f"Invalid or unsupported Relay state format: {path}. Restore a known-good "
+                         "backup or move the file aside to start empty.") from exc
     return accounts, rooms, audit
 
 
