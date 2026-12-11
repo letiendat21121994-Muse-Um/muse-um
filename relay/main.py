@@ -6,7 +6,7 @@ Run from the repo root::
 
 Configuration comes from the environment (see ``relay/config.py``):
 ``RELAY_HOST`` (default ``127.0.0.1``), ``RELAY_PORT`` (default ``8000``),
-``RELAY_ALLOW_PUBLIC_BIND`` (must be ``1``/``true`` to bind ``0.0.0.0``).
+with only loopback or Tailscale bind addresses allowed.
 
 Accounts and bounded room history survive restart; pair codes, live
 sessions and Panel roots do not (PROTOCOL.md §3).
@@ -37,7 +37,9 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
+import ssl
 import sys
 import time
 import urllib.parse
@@ -1191,20 +1193,21 @@ async def _ws_handler(ws, state: RelayState) -> None:
 # ---------------------------------------------------------------------------
 
 async def main() -> None:
-    # Check layer 1 — relay/config.py refuses a public bind without the flag.
     config = load_config()
     address = ipaddress.ip_address(config.host)
     if not (address.is_loopback or address in ipaddress.ip_network("100.64.0.0/10")
             or address in ipaddress.ip_network("fd7a:115c:a1e0::/48")):
         raise ValueError("Relay must bind loopback or a Tailscale IP")
-    # Check layer 2 — independent re-check here in main.py (PROTOCOL.md §0):
-    # refuse to start on 0.0.0.0 unless RELAY_ALLOW_PUBLIC_BIND is set.
-    if os.environ.get("RELAY_HOST", "127.0.0.1").strip() == "0.0.0.0" and \
-            os.environ.get("RELAY_ALLOW_PUBLIC_BIND", "").strip().lower() not in ("1", "true"):
-        raise RuntimeError(
-            "Refusing to bind RELAY_HOST=0.0.0.0 without "
-            "RELAY_ALLOW_PUBLIC_BIND=1 (checked in relay/main.py).")
     state = RelayState(config)
+    tls = None
+    cert, key = os.environ.get("RELAY_TLS_CERT"), os.environ.get("RELAY_TLS_KEY")
+    if cert or key or state.auth.origin.startswith("https://"):
+        if not cert or not key:
+            raise ValueError("HTTPS requires RELAY_TLS_CERT and RELAY_TLS_KEY")
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        if state.auth.origin.startswith("http://"):
+            raise ValueError("TLS requires an HTTPS web origin")
 
     async def handler(ws):
         await _ws_handler(ws, state)
@@ -1221,6 +1224,7 @@ async def main() -> None:
         ping_timeout=20,
         process_request=_process_request,
         create_connection=RelayServerConnection,
+        ssl=tls,
     )
     log.info("Relay listening on %s:%d (panel_online=%s)",
              config.host, config.port, state.panel_online)

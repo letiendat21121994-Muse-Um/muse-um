@@ -16,7 +16,7 @@
 #
 # Dừng demo:  kill $(cat .quickstart/relay.pid .quickstart/panel.pid)
 #              (và `daemon stop` cho từng client đã start).
-# Token đăng nhập KHÔNG được in ra màn hình ở bất kỳ bước nào.
+# Token tài khoản demo không được in ra màn hình.
 
 set -u
 
@@ -54,6 +54,11 @@ if ! "$VENV_PY" -c "import websockets; assert websockets.__version__ == '17.4'" 
     "$VENV_PY" -m pip install -q "websockets==17.4" || { echo "ERROR: pip install failed" >&2; exit 1; }
 fi
 echo "websockets: $("$VENV_PY" -c "import websockets; print(websockets.__version__)")"
+if [ -z "${RELAY_PANEL_KEY:-}" ] || [ -z "${RELAY_INVOKE_KEY:-}" ]; then
+    echo "Set distinct RELAY_PANEL_KEY and RELAY_INVOKE_KEY first (see QUICKSTART.md)." >&2
+    exit 1
+fi
+export RELAY_PANEL_KEY RELAY_INVOKE_KEY
 
 # --- helper: chờ HTTP 200 --------------------------------------------------
 wait_http() {  # wait_http <url> <seconds> <label>
@@ -144,25 +149,31 @@ fi
 # --- 4. Hai tài khoản demo + mã pair ---------------------------------------
 if [ "$PANEL_STARTED" -eq 1 ]; then
     echo "== creating 2 demo accounts + pair codes =="
-    MUSE_UM_RELAY_URL="$RELAY_URL" "$VENV_PY" - <<'EOF'
+    if ! MUSE_UM_RELAY_URL="$RELAY_URL" "$VENV_PY" - <<'EOF'
+import getpass
 import json, os, urllib.request
 
 base = os.environ["MUSE_UM_RELAY_URL"]
+token = getpass.getpass("Owner token: ")
 
 def call(method, path, body=None):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(base + path, data=data, method=method)
+    req.add_header("Authorization", "Bearer " + token)
     if data is not None:
         req.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(req, timeout=10) as r:
         return json.load(r)
 
 for name in ("Demo A", "Demo B"):
-    acc = call("POST", "/api/accounts", {"name": name})
+    acc = call("POST", "/api/accounts", {"name": name, "role": "admin" if name == "Demo A" else "member"})
     pair = call("POST", "/api/pair", {"account_id": acc["account_id"]})
     print(f"  {name}: account_id={acc['account_id']}  pair_code={pair['code']} (expires in 300s)")
 print("  (Login tokens are NOT printed; use the pair codes above, one-time use.)")
 EOF
+    then
+        exit 1
+    fi
 else
     echo "== skipping account creation (Panel offline) =="
 fi

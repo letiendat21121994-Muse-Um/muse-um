@@ -162,8 +162,7 @@ upstream client, không chạy `tailscaled`:**
 | `MUSE_UM_ACCOUNT_TOKEN` | Chỉ khi login bằng token | Login token (~43 ký tự). **Chỉ truyền qua biến môi trường, không bao giờ qua cờ dòng lệnh.** |
 | `MUSE_UM_STATE_DIR` | Không (mặc định `~/.cache/muse-um/`) | Thư mục state của client: `account.token`, `session.json`, `room-queue.jsonl`, `daemon.sock`, `daemon.pid`, `daemon.log`, `daemon-status.json`, `root-id`, `room-watch-state.json`. Mỗi client demo dùng một thư mục riêng. |
 | `MUSE_UM_ROOT_DIR` | Không (mặc định `<repo>/demo-root`) | Thư mục gốc (sandbox) của Panel trên máy host. Invoke chỉ được chạm trong này. |
-| `RELAY_HOST` | Không (mặc định `127.0.0.1`) | Địa chỉ Relay bind. `0.0.0.0` chỉ khi có `RELAY_ALLOW_PUBLIC_BIND=1`. |
-| `RELAY_ALLOW_PUBLIC_BIND` | Không (mặc định tắt) | `1`/`true` mới cho phép Relay bind `0.0.0.0`. |
+| `RELAY_HOST` | Không (mặc định `127.0.0.1`) | Chỉ bind IP Tailscale hoặc loopback. |
 
 ---
 

@@ -32,7 +32,7 @@ def main():
         updated = _account(name, token, args.role)
     state.put_account(account_id, updated,
                       event=_event("recover_account" if args.recover else "create_account",
-                                   None, account_id=account_id, actor="host-local"))
+                                   "host-local", account_id=account_id))
     print(f"Account ID: {account_id}\nToken (shown once): {token}")
 
 

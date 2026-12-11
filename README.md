@@ -93,8 +93,8 @@ localhost.
   attempting an `invoke` and reading it from the `BAD_MESSAGE` error.
 - Invoke is sandboxed to one root directory (`MUSE_UM_ROOT_DIR`); absolute
   paths and `..` escapes are rejected with `FORBIDDEN`.
-- Relay refuses to bind `0.0.0.0` unless `RELAY_ALLOW_PUBLIC_BIND=1` is set
-  explicitly (checked in both `relay/config.py` and `relay/main.py`).
+- Relay accepts only a Tailscale or loopback bind address. See
+  [QUICKSTART.md](QUICKSTART.md) for HTTPS browser access and owner/admin setup.
 - Relay stores account token hashes, rooms and bounded message history in
   a gitignored state file. Pair codes, live sessions and Panel roots expire
   on restart.

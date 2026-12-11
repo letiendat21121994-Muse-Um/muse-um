@@ -27,6 +27,37 @@ Relay; backup riêng vì nó chứa lịch sử phòng.
 State chỉ được lưu từ khi chạy phiên bản này; không thể khôi phục dữ liệu
 đã mất từ Relay cũ chỉ lưu trong RAM.
 
+### Bootstrap owner/admin và mở Phòng Chung trên Chrome
+
+Dừng Relay trước khi bootstrap hoặc recovery (hai tiến trình không được cùng ghi
+state). Nếu config Windows đặt `RELAY_STATE_FILE`, đặt biến đó trong PowerShell
+trỏ đến **cùng file** trước khi chạy:
+
+```powershell
+.\.venv\Scripts\python.exe -m relay.bootstrap owner --name "Đạt"
+.\.venv\Scripts\python.exe -m relay.bootstrap admin --name "Muse Main"
+```
+
+Lưu account ID và token vào password manager; token chỉ hiện một lần. Nếu mất
+quyền, dừng task Relay, chạy `python -m relay.bootstrap owner --recover <account-id>`
+(hoặc dùng `admin` cho tài khoản admin) trên host với quyền ghi state, rồi chạy
+lại Relay. Recovery thay token cũ và giữ membership/lịch sử.
+
+Trong config local, đặt `RELAY_WEB_ORIGIN` bằng URL HTTPS chính xác dùng trên
+Chrome (kèm port nếu không phải 443), `RELAY_TLS_CERT` và `RELAY_TLS_KEY` bằng
+đường dẫn đến chứng chỉ và private key trên host. Chứng chỉ phải khớp DNS
+tailnet và được Chrome tin cậy; `MUSE_UM_RELAY_URL` cho Panel dùng cùng URL đó.
+Đặt `RELAY_PANEL_KEY` ngẫu nhiên (ít nhất 32 ký tự) cho Relay và Panel. Nếu
+cần private invoke, cấp một `RELAY_INVOKE_KEY` khác cho Relay và client
+owner/admin được phép. Không gửi key đó cho member hoặc trình duyệt.
+
+Mở URL trên Chrome, đăng nhập bằng token hoặc mã pair, rồi chọn Phòng Chung.
+Nếu chưa có phòng, owner/admin tạo phòng và mời các tài khoản cần truy cập.
+Lịch sử cũ nhất có thể đã vượt giới hạn retention. Chỉ cho thử HTTP trên
+loopback/tailnet tin cậy: bỏ hai trường TLS, dùng URL `http://...` cho
+origin và Panel, và đặt `RELAY_WEB_ALLOW_HTTP` thành `"1"`; cookie khi đó
+không có cờ Secure. Không bật Funnel, tunnel hoặc port-forward.
+
 ```powershell
 # Nếu lấy repo từ ZIP GitHub: kiểm tra nội dung script trước rồi bỏ Mark of the Web.
 Unblock-File -LiteralPath .\windows-autostart.ps1
@@ -39,7 +70,7 @@ Start-ScheduledTask -TaskName 'Muse-UM Panel'
 Hai task chạy ở lần **đăng nhập Windows** tiếp theo, không chạy trước logon.
 Task chạy ẩn; không cần giữ cửa sổ PowerShell đang mở.
 Relay sẽ được Task Scheduler thử lại nếu Tailscale chưa sẵn sàng; Panel tự
-reconnect. Kiểm tra `http://<IP-Tailscale-host>:8000/health` trả 200 và
+reconnect. Kiểm tra `<MUSE_UM_RELAY_URL>/health` trả 200 và
 `panel_online: true`; khi cần xem `windows-relay.log` / `windows-panel.log`.
 Dừng hoặc gỡ hai task trong Task Scheduler nếu không muốn chạy nữa.
 Chỉ cho phép các IP Tailscale đã duyệt qua firewall, không bind mọi
@@ -49,6 +80,10 @@ interface và **không forward port 8000 ra Internet**.
 
 ```bash
 cd ~/workspace/muse-um
+export RELAY_PANEL_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export RELAY_INVOKE_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+# Một lần, trước khi khởi động Relay, sau khi cài requirements vào .venv:
+.venv/bin/python -m relay.bootstrap owner --name "Demo owner"
 ./quickstart.sh
 ```
 
@@ -57,7 +92,8 @@ Script sẽ:
 1. Tạo `.venv` (Python 3.12) nếu chưa có, cài `websockets==17.4`.
 2. Khởi động Relay trên `127.0.0.1:8000` và Panel ở chế độ nền, chờ
    `/health` trả 200.
-3. Tạo 2 tài khoản demo (**Demo A**, **Demo B**) + mã pair (8 ký tự, hết
+3. Nhận owner token (không echo) và tạo 2 tài khoản demo
+   (**Demo A** admin, **Demo B** member) + mã pair (8 ký tự, hết
    hạn sau **5 phút** — làm bước 2 ngay).
 4. In ra các lệnh tiếp theo.
 
