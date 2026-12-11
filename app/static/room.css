@@ -10,4 +10,5 @@ textarea { display: block; box-sizing: border-box; width: 100%; min-height: 5rem
 #messages { padding-left: 0; list-style: none; }
 #messages li { border-bottom: 1px solid #80808080; padding: .65rem 0; }
 #messages p { white-space: pre-wrap; overflow-wrap: anywhere; margin: .35rem 0; }
+#messages blockquote { border-inline-start: 3px solid #80808080; margin: .35rem 0; padding-inline-start: .6rem; overflow-wrap: anywhere; }
 #one-time { overflow-wrap: anywhere; }

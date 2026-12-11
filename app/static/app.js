@@ -2,6 +2,7 @@
 const $ = (id) => document.getElementById(id);
 let me, room, cursor = 0, replyTo, pending, generation = 0, loading = false;
 let timer;
+const historyById = new Map();
 
 async function api(path, body) {
   const response = await fetch("/api/" + path, body === undefined ? {} : {
@@ -26,6 +27,7 @@ function showLogin() {
   room = null;
   generation++;
   $("messages").replaceChildren();
+  historyById.clear();
   $("members").replaceChildren();
   $("rooms").replaceChildren();
   $("post").reset();
@@ -53,8 +55,19 @@ function addMessage(message) {
   const button = document.createElement("button");
   button.textContent = "Trả lời";
   button.onclick = () => reply(message);
-  li.append(name, text, button);
+  li.append(name);
+  if (message.reply_to) {
+    const quote = document.createElement("blockquote");
+    const parent = historyById.get(message.reply_to);
+    const excerpt = parent?.text.trim().replace(/\s+/g, " ");
+    quote.textContent = parent
+      ? parent.author_name + " · #" + parent.seq + ": " + excerpt.slice(0, 120) + (excerpt.length > 120 ? "…" : "")
+      : "Tin nhắn được trả lời không còn trong lịch sử.";
+    li.append(quote);
+  }
+  li.append(text, button);
   $("messages").append(li);
+  historyById.set(message.id, message);
 }
 async function loadMessages() {
   if (!room || loading) return;
@@ -85,6 +98,7 @@ async function selectRoom() {
   cursor = 0;
   $("gap").textContent = "";
   $("messages").replaceChildren();
+  historyById.clear();
   $("members").replaceChildren();
   $("more").hidden = true;
   $("post").hidden = !room;
