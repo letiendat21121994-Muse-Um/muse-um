@@ -93,9 +93,10 @@ async function loadMessages(direction = "newer") {
       newest = page.next_seq;
     }
     $("more").hidden = oldest === undefined || oldest <= page.first_seq;
-    let contiguous = page.ack_seq;
+    const floor = Math.max(page.ack_seq, page.first_seq - 1);
+    let contiguous = floor;
     while (loadedSequences.has(contiguous + 1)) contiguous++;
-    if (contiguous > page.ack_seq) await api(path + "/ack", {seq: contiguous});
+    if (contiguous > floor) await api(path + "/ack", {seq: contiguous});
   } finally {
     if (loading === version) loading = undefined;
   }
