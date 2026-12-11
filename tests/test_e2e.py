@@ -1307,6 +1307,37 @@ print(json.dumps(checks))
         step("web admin cannot invoke even with private capability", denied)
         step("WebSocket rejects an authenticated cookie from an unapproved Origin", foreign)
 
+        async def preauth_limits():
+            import websockets
+            from contextlib import AsyncExitStack
+
+            async with AsyncExitStack() as stack:
+                pending = [await stack.enter_async_context(websockets.connect(WS_URL))
+                           for _ in range(4)]
+                try:
+                    async with websockets.connect(WS_URL):
+                        limited = False
+                except websockets.exceptions.InvalidStatus as exc:
+                    limited = exc.response.status_code == 503
+                async with websockets.connect(WS_URL + "/ws", origin=RELAY_URL,
+                                              additional_headers={"Cookie": browser["Cookie"]}) as ws:
+                    pong = await _ws_rpc(ws, {"type": "ping", "id": "reserved-slot"})
+                async def keep_sending(ws):
+                    try:
+                        while True:
+                            await ws.send('{"type":"ping"}')
+                            await ws.recv()
+                            await asyncio.sleep(0.25)
+                    except websockets.exceptions.ConnectionClosed:
+                        return ws.close_code == 1008 and ws.close_reason == "authentication timeout"
+
+                expired = await asyncio.wait_for(keep_sending(pending[0]), 13)
+                return limited and pong.get("type") == "pong", expired
+
+        limited, expired = asyncio.run(preauth_limits())
+        step("pre-auth IP limit leaves capacity for a cookie-authenticated socket", limited)
+        step("pre-auth deadline expires despite continuous application pings", expired)
+
         messages_path = f"/api/rooms/{room_id}/messages"
         before = asyncio.run(ws_room_history(acc_a["token"], room_id))[-1]["seq"]
         payload = {"text": "web post after restart", "idempotency_key": "web-e2e-retry",

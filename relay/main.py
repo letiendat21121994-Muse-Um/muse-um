@@ -454,6 +454,8 @@ async def process_request(state: RelayState, connection, request: Request):
                 return _json_response(401, {"error": "login required"})
         elif request.path != "/":
             return _json_response(403, {"error": "browser socket requires a session"})
+        elif _preauth_full(state, connection, request):
+            return _json_response(503, {"error": "unauthenticated connection limit"})
         return None  # WebSocket handshake — let websockets handle it.
     try:
         return await _handle_http(state, connection, request)
@@ -1137,6 +1139,16 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
     await _send_error(ws, req_id, "BAD_MESSAGE", f"unknown message type: {msg_type}")
 
 
+def _preauth_full(state, connection, request):
+    if state.auth.capability(request, "X-Muse-Panel", state.auth.panel_key):
+        return False
+    pending = [ws for ws, meta in state.conn_meta.items()
+               if meta["account_id"] is None and not meta["is_panel"]
+               and not state.auth.capability(ws.request, "X-Muse-Panel", state.auth.panel_key)]
+    return (len(pending) >= auth.MAX_UNAUTHENTICATED_CONNECTIONS
+            or sum(_peer(ws) == _peer(connection) for ws in pending) >= auth.MAX_UNAUTHENTICATED_PER_IP)
+
+
 async def _ws_handler(ws, state: RelayState) -> None:
     if len(state.connections) >= auth.MAX_CONNECTIONS:
         await ws.close(1013, "connection limit")
@@ -1147,17 +1159,27 @@ async def _ws_handler(ws, state: RelayState) -> None:
     if web and (not account_id or _connection_count(state, account_id) >= auth.MAX_ACCOUNT_CONNECTIONS):
         await ws.close(1008, "authentication or connection limit")
         return
+    if not web and _preauth_full(state, ws, ws.request):
+        await ws.close(1013, "unauthenticated connection limit")
+        return
     meta = {"session_id": None, "account_id": account_id, "web": web,
             "cookie": cookie, "joined": set(), "is_panel": False}
     state.connections.add(ws)
     state.conn_meta[ws] = meta
+    loop = asyncio.get_running_loop()
+    auth_deadline = loop.time() + auth.AUTH_TIMEOUT
     try:
         while True:
-            timeout = None if meta["is_panel"] else (auth.IDLE_TIMEOUT if meta["account_id"] else 15)
+            preauth = not meta["is_panel"] and meta["account_id"] is None
+            deadline = (auth_deadline if preauth else
+                        None if meta["is_panel"] else loop.time() + auth.IDLE_TIMEOUT)
             try:
-                raw = await asyncio.wait_for(ws.recv(), timeout)
+                if deadline is not None and loop.time() >= deadline:
+                    raise TimeoutError
+                async with asyncio.timeout_at(deadline):
+                    raw = await ws.recv()
             except TimeoutError:
-                await ws.close(1008, "idle timeout")
+                await ws.close(1008, "authentication timeout" if preauth else "idle timeout")
                 return
             if web and not _authenticated(state, meta):
                 await ws.close(1008, "session expired")
