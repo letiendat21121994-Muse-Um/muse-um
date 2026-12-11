@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import shutil
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -75,9 +76,41 @@ def load(path: Path, history_limit: int) -> tuple[dict, dict, list]:
             room["messages"] = room["messages"][-history_limit:]
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise ValueError("Invalid or unsupported Relay state format") from exc
-    if version == 1:
-        save(path, accounts, rooms, audit)
     return accounts, rooms, audit
+
+
+def _sync_parent(path: Path) -> None:
+    if os.name == "posix":
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+
+def _backup_v1(path: Path) -> None:
+    try:
+        source = path.open("rb")
+    except FileNotFoundError:
+        return
+    with source:
+        if json.load(source)["version"] != 1:
+            return
+        source.seek(0)
+        backup = path.with_name(f"{path.name}.v1.bak")
+        try:
+            fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            return
+        try:
+            with os.fdopen(fd, "wb") as destination:
+                shutil.copyfileobj(source, destination)
+                destination.flush()
+                os.fsync(destination.fileno())
+            _sync_parent(backup)
+        except OSError:
+            backup.unlink(missing_ok=True)
+            raise
 
 
 def save(path: Path, accounts: dict, rooms: dict, audit: list) -> None:
@@ -98,6 +131,7 @@ def save(path: Path, accounts: dict, rooms: dict, audit: list) -> None:
             json.dump(data, file, separators=(",", ":"))
             file.flush()
             os.fsync(file.fileno())
+        _backup_v1(path)
         os.replace(temp_path, path)
         temp_path = None
     except OSError as exc:
@@ -108,13 +142,8 @@ def save(path: Path, accounts: dict, rooms: dict, audit: list) -> None:
                 temp_path.unlink(missing_ok=True)
             except OSError:
                 pass
-    if os.name == "posix":
-        try:
-            dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except OSError:
-            # The replacement is already visible; keep in-memory state in sync.
-            log.exception("Relay state was replaced but its directory could not be synced")
+    try:
+        _sync_parent(path)
+    except OSError:
+        # The replacement is already visible; keep in-memory state in sync.
+        log.exception("Relay state was replaced but its directory could not be synced")

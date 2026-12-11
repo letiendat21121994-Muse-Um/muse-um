@@ -69,7 +69,9 @@ Pair codes, live sessions and Panel roots are not persisted.
 
 Snapshot version 2 adds `role` (`owner`, `admin`, `member`), `revoked`
 and `created_at` (epoch seconds or null) to accounts. Version 1 accounts
-migrate as members with their existing tokens. Each room tracks
+migrate as members with their existing tokens. Startup leaves the file
+unchanged; the first write preserves it as `<state-file>.v1.bak`
+without overwriting an existing backup. Each room tracks
 `last_seq`, a monotonically increasing counter not affected by trimming,
 and the per-account `acks` and `idempotency` indexes. Migration numbers
 retained messages from 1 in chronological order. The append-only
