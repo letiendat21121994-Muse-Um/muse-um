@@ -5,8 +5,8 @@ Run from the repo root::
     python -m relay.main
 
 Configuration comes from the environment (see ``relay/config.py``):
-``RELAY_HOST`` (default ``127.0.0.1``), ``RELAY_PORT`` (default ``8000``),
-with only loopback or Tailscale bind addresses allowed.
+``RELAY_HOST`` (default ``127.0.0.1``) and ``RELAY_PORT`` (default ``8000``).
+Only loopback or Tailscale bind addresses are allowed.
 
 Accounts and bounded room history survive restart; pair codes, live
 sessions and Panel roots do not (PROTOCOL.md §3).
@@ -240,7 +240,12 @@ class RelayState:
             if credential is None:
                 return 429, None, None
             if account["revoked"]:
-                self.put_account(account_id, {**account, "revoked": False})
+                try:
+                    self.put_account(account_id, {**account, "revoked": False})
+                except storage.StateWriteError:
+                    state_cookie = credential.split(";", 1)[0].split("=", 1)[1]
+                    self.auth.sessions.pop(auth.digest(state_cookie), None)
+                    raise
         del self.pair_codes[code]
         return 200, account_id, credential
 
