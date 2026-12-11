@@ -580,12 +580,10 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         if account is None:
             await _send_error(ws, req_id, "BAD_MESSAGE", "account not found")
             return
-        if not account["token_hashes"]:
-            await _send_error(ws, req_id, "AUTH_REQUIRED", "account token was revoked")
-            return
         token = _new_token()
         state.put_account(account_id, {
-            **account, "token_hashes": [*account["token_hashes"], _token_hash(token)],
+            **account, "revoked": False,
+            "token_hashes": [*account["token_hashes"], _token_hash(token)],
         })
         entry["used"] = True
         await _send_result(ws, req_id, "pair_result",
