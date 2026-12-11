@@ -5,12 +5,12 @@ Windows, không cần Tailscale).
 
 ## Windows host: tự chạy Relay + Panel khi đăng nhập
 
-Sau khi bản thay đổi được duyệt, cài Python 3.12 và đăng nhập Tailscale trên
+Sau khi bản thay đổi được duyệt, cài Python 3.12+ và đăng nhập Tailscale trên
 Windows host. Mở **Windows PowerShell** bằng tài khoản sẽ dùng để đăng nhập
 máy, rồi chạy từ thư mục repo:
 
 ```powershell
-py -3.12 -m venv .venv
+py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 Copy-Item windows-host.example.json windows-host.json
 tailscale ip -4
@@ -28,6 +28,8 @@ State chỉ được lưu từ khi chạy phiên bản này; không thể khôi 
 đã mất từ Relay cũ chỉ lưu trong RAM.
 
 ```powershell
+# Nếu lấy repo từ ZIP GitHub: kiểm tra nội dung script trước rồi bỏ Mark of the Web.
+Unblock-File -LiteralPath .\windows-autostart.ps1
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\windows-autostart.ps1
 # Chạy thử ngay sau khi đã dừng Relay/Panel chạy thủ công:
 Start-ScheduledTask -TaskName 'Muse-UM Relay'
@@ -35,6 +37,7 @@ Start-ScheduledTask -TaskName 'Muse-UM Panel'
 ```
 
 Hai task chạy ở lần **đăng nhập Windows** tiếp theo, không chạy trước logon.
+Task chạy ẩn; không cần giữ cửa sổ PowerShell đang mở.
 Relay sẽ được Task Scheduler thử lại nếu Tailscale chưa sẵn sàng; Panel tự
 reconnect. Kiểm tra `http://<IP-Tailscale-host>:8000/health` trả 200 và
 `panel_online: true`; khi cần xem `windows-relay.log` / `windows-panel.log`.

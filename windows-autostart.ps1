@@ -33,7 +33,7 @@ if ($Mode -eq 'Register') {
         -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 255
     foreach ($Component in 'Relay', 'Panel') {
         $Action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') `
-            -Argument ('-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}" -Mode {1}' -f $PSCommandPath, $Component) `
+            -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}" -Mode {1}' -f $PSCommandPath, $Component) `
             -WorkingDirectory $Repo
         Register-ScheduledTask -TaskName "Muse-UM $Component" -Action $Action -Trigger $Trigger `
             -Principal $Principal -Settings $Settings -Force | Out-Null
