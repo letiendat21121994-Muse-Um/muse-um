@@ -826,6 +826,12 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
     if meta["web"] and msg_type in {"pair", "login", "hello", "invoke_result", "close"}:
         await _send_error(ws, req_id, "FORBIDDEN", "not available on the web socket")
         return
+    if msg_type == "chunked_upload_ack":
+        if meta["is_panel"] and isinstance(data.get("upload_id"), str):
+            entry = state.pending_invokes.get(data["upload_id"])
+            if entry and entry.get("upload") and req_id == entry["request_id"]:
+                await _send_result(entry["ws"], req_id, "chunked_upload_ack")
+        return
 
     # -- Task API: never available; groups lock work via room messages (§4) --
     if msg_type.startswith("task_"):
@@ -1138,20 +1144,30 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         asyncio.create_task(_invoke_timeout(state, invoke_id))
         return  # outcome arrives later as invoke_result
 
-    # -- chunked file transfer (§7): forward to the Panel unchanged ---------------
+    # -- chunked file transfer (§7) ----------------------------------------------
     if msg_type in ("chunked_upload_start", "chunked_upload_chunk",
                    "chunked_upload_end"):
         if not state.panel_online:
             await _send_error(ws, req_id, "APP_OFFLINE",
                               "No Panel/app connection is online")
             return
+        upload_id = data.get("upload_id")
+        if not isinstance(upload_id, str):
+            await _send_error(ws, req_id, "BAD_MESSAGE", "upload_id is required")
+            return
+        entry = state.pending_invokes.get(upload_id)
         if msg_type == "chunked_upload_start":
-            upload_id = data.get("upload_id")
-            if isinstance(upload_id, str):
-                state.pending_invokes[upload_id] = {"ws": ws, "request_id": req_id}
+            if entry is not None:
+                await _send_error(ws, req_id, "BAD_MESSAGE", "upload_id already in use")
+                return
+        elif not entry or not entry.get("upload") or entry["ws"] is not ws:
+            await _send_error(ws, req_id, "BAD_MESSAGE", "unknown upload_id")
+            return
+        state.pending_invokes[upload_id] = {"ws": ws, "request_id": req_id, "upload": True}
         try:
             await state.panel_ws.send(json.dumps(data))
         except ConnectionClosed:
+            state.pending_invokes.pop(upload_id, None)
             await _send_error(ws, req_id, "APP_OFFLINE",
                               "No Panel/app connection is online")
         return
@@ -1227,6 +1243,9 @@ async def _ws_handler(ws, state: RelayState) -> None:
     except ConnectionClosed:
         pass
     finally:
+        for upload_id, entry in list(state.pending_invokes.items()):
+            if entry.get("upload") and entry["ws"] is ws:
+                state.pending_invokes.pop(upload_id, None)
         state.sessions.pop(meta["session_id"], None)
         state.connections.discard(ws)
         state.conn_meta.pop(ws, None)

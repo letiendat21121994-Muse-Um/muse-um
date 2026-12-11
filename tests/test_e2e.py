@@ -845,6 +845,41 @@ def main() -> int:
         digest = hashlib.sha256(payload).hexdigest()
         local_big = tmp / "big.bin"
         local_big.write_bytes(payload)
+        upload_timing = subprocess.run([PY, "-c", '''
+import asyncio
+import json
+from tools.muse_client.client import RelayClient, RelayError
+
+async def check():
+    client = RelayClient("http://127.0.0.1:8000")
+    class Socket:
+        stalled = False
+        async def send(self, raw):
+            frame = json.loads(raw)
+            if not self.stalled:
+                await asyncio.sleep(0.06)
+                kind = "invoke_result" if frame["type"] == "chunked_upload_end" else "chunked_upload_ack"
+                client._dispatch({"type": kind, "id": frame["id"]})
+
+    client.ws = Socket()
+    frames = [{"type": "chunked_upload_start"}, {"type": "chunked_upload_chunk"},
+              {"type": "chunked_upload_chunk"}, {"type": "chunked_upload_end"}]
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    result = await client.upload(frames, timeout=0.17)
+    assert result["type"] == "invoke_result" and loop.time() - start > 0.17
+    client.ws.stalled = True
+    try:
+        await client.upload(frames, timeout=0.05)
+    except RelayError as exc:
+        assert exc.code == "APP_OFFLINE" and "chunked_upload_start" in exc.message
+    else:
+        raise AssertionError("stalled upload didn't time out")
+
+asyncio.run(check())
+'''], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=5)
+        step("chunked upload timeout resets on progress and still detects stalled replies",
+             upload_timing.returncode == 0, tail(upload_timing.stderr))
         r = run_client(state_a, "invoke", "--tool", "write_file", "--args",
                        json.dumps({"path": "big.bin", "mode": "create"}),
                        "--chunked-file", str(local_big), timeout=120.0)

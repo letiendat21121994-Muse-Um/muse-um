@@ -639,21 +639,24 @@ class PanelSession:
         }
         log.info("chunked upload %s started (%d chunks)",
                  upload_id, total_chunks)
+        await self.send({"type": "chunked_upload_ack", "id": msg.get("id"), "upload_id": upload_id})
 
     async def handle_chunked_chunk(self, msg: dict) -> None:
-        upload = self.uploads.get(msg.get("upload_id"))
+        upload_id = msg.get("upload_id")
+        upload = self.uploads.get(upload_id)
         if upload is None:
-            log.warning("chunk for unknown upload_id; ignored")
+            await self.send_invoke_result(upload_id, False, None, "unknown upload_id")
             return
         try:
             index = int(msg.get("index"))
             data = base64.b64decode(msg.get("data_base64", ""),
                                     validate=True)
         except Exception:
-            log.warning("bad chunk for upload %s; ignored",
-                        msg.get("upload_id"))
+            self.uploads.pop(upload_id, None)
+            await self.send_invoke_result(upload_id, False, None, "invalid upload chunk")
             return
         upload["chunks"][index] = data
+        await self.send({"type": "chunked_upload_ack", "id": msg.get("id"), "upload_id": upload_id})
 
     async def handle_chunked_end(self, msg: dict) -> None:
         upload_id = msg.get("upload_id")

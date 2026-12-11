@@ -211,16 +211,18 @@ class RelayClient:
         self._pending[req_id] = fut
         if msg_type == "invoke":
             self._invoke_waiters.append(fut)
-        await self.ws.send(json.dumps(payload))
         try:
-            msg = await asyncio.wait_for(fut, timeout=timeout)
+            async with asyncio.timeout(timeout):
+                await self.ws.send(json.dumps(payload))
+                msg = await fut
         except asyncio.TimeoutError as exc:
+            raise RelayError("APP_OFFLINE", f"timed out waiting for {msg_type}") from exc
+        except websockets.exceptions.ConnectionClosed as exc:
+            raise RelayError("APP_OFFLINE", "Relay connection closed") from exc
+        finally:
             self._pending.pop(req_id, None)
             if fut in self._invoke_waiters:
                 self._invoke_waiters.remove(fut)
-            raise RelayError("APP_OFFLINE", f"timed out waiting for {msg_type}") from exc
-        if fut in self._invoke_waiters:
-            self._invoke_waiters.remove(fut)
         if msg.get("type") == "error":
             raise RelayError(
                 str(msg.get("code", "BAD_MESSAGE")), str(msg.get("message", ""))
@@ -228,44 +230,16 @@ class RelayClient:
         return msg
 
     async def upload(self, frames, timeout: float) -> dict:
-        """Stream upload frames while listening for errors and the final result."""
-        if self.ws is None:
-            raise RelayError("APP_OFFLINE", "not connected to the Relay")
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        request_ids = []
-
-        async def send_frames():
-            for frame in frames:
-                if fut.done():
-                    return
-                req_id = "req_" + secrets.token_hex(8)
-                request_ids.append(req_id)
-                self._pending[req_id] = fut
-                await self.ws.send(json.dumps({"id": req_id, **frame}))
-                await asyncio.sleep(0)
-
-        sender = asyncio.create_task(send_frames())
-        try:
-            async with asyncio.timeout(timeout):
-                await asyncio.wait((sender, fut), return_when=asyncio.FIRST_COMPLETED)
-                if sender.done() and not fut.done():
-                    sender.result()
-                msg = await fut
-        except asyncio.TimeoutError as exc:
-            raise RelayError(
-                "APP_OFFLINE", "timed out waiting for chunked upload result"
-            ) from exc
-        finally:
-            for req_id in request_ids:
-                self._pending.pop(req_id, None)
-            fut.cancel()
-            sender.cancel()
-            await asyncio.gather(sender, return_exceptions=True)
-        if msg.get("type") == "error":
-            raise RelayError(
-                str(msg.get("code", "BAD_MESSAGE")), str(msg.get("message", ""))
-            )
-        return msg
+        """Wait at most timeout seconds for progress on each upload frame."""
+        for frame in frames:
+            msg_type = frame["type"]
+            fields = {key: value for key, value in frame.items() if key != "type"}
+            reply = await self.request(msg_type, timeout=timeout, **fields)
+            if reply.get("type") == "invoke_result":
+                return reply
+            if reply.get("type") != "chunked_upload_ack" or msg_type == "chunked_upload_end":
+                raise RelayError("BAD_MESSAGE", f"unexpected reply to {msg_type}")
+        raise RelayError("BAD_MESSAGE", "missing chunked upload result")
 
     # -- Relay API (PROTOCOL.md §4) ------------------------------------
     async def pair(self, code: str) -> dict:
