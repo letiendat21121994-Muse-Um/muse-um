@@ -74,7 +74,8 @@ migrate as members with their existing tokens. Each room tracks
 and the per-account `acks` and `idempotency` indexes. Migration numbers
 retained messages from 1 in chronological order. The append-only
 `audit` list includes action, actor/target IDs and timestamp, never
-tokens or pair codes. Legacy anonymous HTTP administration has no actor ID.
+tokens or pair codes. It retains the latest `RELAY_AUDIT_LIMIT` events
+(default 5000). Legacy anonymous HTTP administration has no actor ID.
 
 ## 4. Client → Relay messages
 

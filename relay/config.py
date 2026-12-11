@@ -25,6 +25,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 DEFAULT_STATE_FILE = Path(__file__).resolve().parent.parent / "relay-state.json"
 DEFAULT_HISTORY_LIMIT = 500
+DEFAULT_AUDIT_LIMIT = 5000
 
 #: Values accepted as "true" for RELAY_ALLOW_PUBLIC_BIND (PROTOCOL.md §0).
 _TRUE_VALUES = {"1", "true"}
@@ -39,6 +40,7 @@ class RelayConfig:
     allow_public_bind: bool = False
     state_file: Path = DEFAULT_STATE_FILE
     history_limit: int = DEFAULT_HISTORY_LIMIT
+    audit_limit: int = DEFAULT_AUDIT_LIMIT
 
 
 def validate_public_bind(host: str, allow_public_bind: bool) -> None:
@@ -89,8 +91,14 @@ def load_config(env: dict | None = None) -> RelayConfig:
         raise ValueError("RELAY_HISTORY_LIMIT must be a positive integer") from exc
     if history_limit < 1:
         raise ValueError("RELAY_HISTORY_LIMIT must be a positive integer")
+    try:
+        audit_limit = int(env.get("RELAY_AUDIT_LIMIT") or DEFAULT_AUDIT_LIMIT)
+    except ValueError as exc:
+        raise ValueError("RELAY_AUDIT_LIMIT must be a positive integer") from exc
+    if audit_limit < 1:
+        raise ValueError("RELAY_AUDIT_LIMIT must be a positive integer")
     return RelayConfig(host=host, port=port, allow_public_bind=allow_public_bind,
-                       state_file=state_file, history_limit=history_limit)
+                       state_file=state_file, history_limit=history_limit, audit_limit=audit_limit)
 
 
 # Backwards-friendly alias.

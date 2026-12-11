@@ -146,7 +146,9 @@ class RelayState:
     def __init__(self, config: RelayConfig) -> None:
         self.state_file = config.state_file
         self.history_limit = config.history_limit
+        self.audit_limit = config.audit_limit
         self.accounts, self.rooms, self.audit = storage.load(self.state_file, self.history_limit)
+        self.audit = self.audit[-self.audit_limit:]
         self.pair_codes: dict[str, dict] = {}     # code -> {account_id, expires_at, used}
         self.sessions: dict[str, dict] = {}       # session_id -> {"account_id"}
         self.panel_ws = None                      # at most one Panel connection
@@ -161,7 +163,7 @@ class RelayState:
     def commit(self, *, accounts=None, rooms=None, event=None) -> None:
         accounts = self.accounts if accounts is None else accounts
         rooms = self.rooms if rooms is None else rooms
-        audit = self.audit if event is None else [*self.audit, {**event, "ts": time.time()}]
+        audit = self.audit if event is None else [*self.audit, {**event, "ts": time.time()}][-self.audit_limit:]
         storage.save(self.state_file, accounts, rooms, audit)
         self.accounts, self.rooms, self.audit = accounts, rooms, audit
 
