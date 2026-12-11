@@ -175,7 +175,13 @@ class RelayState:
         self.accounts, self.rooms, self.audit = accounts, rooms, audit
 
     def put_account(self, account_id: str, account: dict, *, event=None) -> None:
+        prior = self.accounts.get(account_id, {}).get("token_hashes", [])
         self.commit(accounts=self.accounts | {account_id: account}, event=event)
+        revoked = {_token_id(digest) for digest in prior if digest not in account["token_hashes"]}
+        if revoked:
+            for ws, meta in self.conn_meta.items():
+                if meta["account_id"] == account_id and meta.get("token_id") in revoked:
+                    asyncio.create_task(ws.close(4001, "account credential revoked"))
 
     def issue_pair_token(self, account_id: str) -> str:
         account = self.accounts[account_id]
@@ -702,6 +708,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         session_id = meta["session_id"]
         account_id = meta["account_id"]
         if _require_session(state, meta):
+            meta.pop("token_id", None)
             state.put_account(account_id, {**state.accounts[account_id], "token_hashes": [],
                                            "revoked": True},
                               event=_event("revoke_account", account_id, account_id=account_id))
@@ -711,6 +718,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         meta["account_id"] = None
         meta["joined"] = set()
         await _send_result(ws, req_id, "close_result", ok=True)
+        await ws.close(4001, "account credential revoked")
         return
 
     # -- Everything below needs a logged-in session --------------------------

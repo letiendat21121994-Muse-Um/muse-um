@@ -1211,7 +1211,19 @@ print(json.dumps(checks))
             return asyncio.run(ws_credential("pair", code=pair["code"]))["token"]
 
         oldest = rotate["token"]
-        first, second = pair_token(), pair_token()
+        first = pair_token()
+        _, rotation_pair = http_json("POST", "/api/pair", {"account_id": rotate["account_id"]})
+
+        async def rotate_while_connected():
+            import websockets
+            async with websockets.connect(WS_URL) as ws:
+                login = await _ws_rpc(ws, {"type": "login", "id": "evict-login", "token": oldest})
+                paired = await ws_credential("pair", code=rotation_pair["code"])
+                await asyncio.wait_for(ws.wait_closed(), 5)
+                return paired.get("token"), login.get("type") == "login_result" and ws.close_code == 4001
+
+        second, disconnected = asyncio.run(rotate_while_connected())
+        step("evicting a token closes its active socket with code 4001", disconnected)
         step("pair rotation evicts the oldest token and keeps the two newest",
              asyncio.run(ws_credential("login", token=oldest)).get("code") == "AUTH_REQUIRED"
              and all(asyncio.run(ws_credential("login", token=token)).get("type") == "login_result"
