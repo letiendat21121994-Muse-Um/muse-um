@@ -153,6 +153,8 @@ class RelayState:
         self.audit_limit = config.audit_limit
         self.max_tokens = config.max_tokens
         self.accounts, self.rooms, self.audit = storage.load(self.state_file, self.history_limit)
+        for account in self.accounts.values():
+            account["token_hashes"] = account["token_hashes"][-self.max_tokens:]
         self.audit = self.audit[-self.audit_limit:]
         self.pair_codes: dict[str, dict] = {}     # code -> {account_id, expires_at, used}
         self.sessions: dict[str, dict] = {}       # session_id -> {"account_id"}
