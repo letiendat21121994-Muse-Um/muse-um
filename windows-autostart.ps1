@@ -30,7 +30,7 @@ if ($Mode -eq 'Register') {
     $Principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
     $Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan) `
-        -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 999
+        -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 255
     foreach ($Component in 'Relay', 'Panel') {
         $Action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') `
             -Argument ('-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}" -Mode {1}' -f $PSCommandPath, $Component) `
