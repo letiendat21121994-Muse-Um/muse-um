@@ -880,6 +880,31 @@ asyncio.run(check())
 '''], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=5)
         step("chunked upload timeout resets on progress and still detects stalled replies",
              upload_timing.returncode == 0, tail(upload_timing.stderr))
+
+        async def legacy_upload():
+            import websockets
+
+            async with websockets.connect(WS_URL, additional_headers={"X-Muse-Invoke": INVOKE_KEY}) as ws:
+                await _ws_rpc(ws, {"type": "login", "id": "legacy-login", "token": acc_a["token"]})
+                upload_id = "upl_" + secrets.token_hex(8)
+                content = b"legacy upload"
+                frames = [
+                    {"type": "chunked_upload_start", "id": "legacy-start", "tool": "write_file",
+                     "args": {"path": "legacy.bin", "mode": "create"}, "total_chunks": 1,
+                     "total_size": len(content), "sha256": hashlib.sha256(content).hexdigest()},
+                    {"type": "chunked_upload_chunk", "id": "legacy-chunk", "index": 0,
+                     "data_base64": base64.b64encode(content).decode()},
+                    {"type": "chunked_upload_end", "id": "legacy-end"},
+                ]
+                for frame in frames:
+                    await ws.send(json.dumps({**frame, "upload_id": upload_id}))
+                first = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                return (first.get("type") == "invoke_result" and first.get("ok") is True
+                        and first.get("id") == "legacy-start"
+                        and (root_dir / "legacy.bin").read_bytes() == content)
+
+        step("legacy chunked upload gets its final result first, correlated to start",
+             asyncio.run(legacy_upload()))
         r = run_client(state_a, "invoke", "--tool", "write_file", "--args",
                        json.dumps({"path": "big.bin", "mode": "create"}),
                        "--chunked-file", str(local_big), timeout=120.0)

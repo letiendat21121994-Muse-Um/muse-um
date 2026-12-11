@@ -76,6 +76,7 @@ async def upload_chunked(
 
     def frames():
         yield {"type": "chunked_upload_start", "upload_id": upload_id,
+               "progress_acks": True,
                "tool": "write_file", "args": {"path": remote_path, "mode": mode},
                "total_chunks": total_chunks, "total_size": total_size, "sha256": sha256}
         for index, block in iter_file_chunks(local_path):

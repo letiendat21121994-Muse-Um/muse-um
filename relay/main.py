@@ -829,7 +829,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
     if msg_type == "chunked_upload_ack":
         if meta["is_panel"] and isinstance(data.get("upload_id"), str):
             entry = state.pending_invokes.get(data["upload_id"])
-            if entry and entry.get("upload") and req_id == entry["request_id"]:
+            if entry and entry.get("progress_acks") and req_id == entry["request_id"]:
                 await _send_result(entry["ws"], req_id, "chunked_upload_ack")
         return
 
@@ -1163,7 +1163,13 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         elif not entry or not entry.get("upload") or entry["ws"] is not ws:
             await _send_error(ws, req_id, "BAD_MESSAGE", "unknown upload_id")
             return
-        state.pending_invokes[upload_id] = {"ws": ws, "request_id": req_id, "upload": True}
+        if entry is None:
+            state.pending_invokes[upload_id] = {
+                "ws": ws, "request_id": req_id, "upload": True,
+                "progress_acks": data.get("progress_acks") is True,
+            }
+        elif entry["progress_acks"]:
+            entry["request_id"] = req_id
         try:
             await state.panel_ws.send(json.dumps(data))
         except ConnectionClosed:

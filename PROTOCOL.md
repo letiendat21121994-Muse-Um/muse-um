@@ -161,9 +161,11 @@ Upload (`invoke --tool write_file --chunked-file <local-path>`):
    (256 KiB raw per chunk → ≈342 KiB base64, under the 1 MB frame limit).
 3. client → `chunked_upload_end` `{upload_id}` → Panel assembles, verifies
    SHA-256, writes the file, replies `invoke_result` for the upload_id.
-The Panel acknowledges a successful start and each accepted chunk with
-`chunked_upload_ack`; the client sends the next frame only after this
-acknowledgment. The upload timeout applies separately to each frame/reply.
+If the start frame includes `progress_acks: true`, the Panel acknowledges
+a successful start and each accepted chunk with `chunked_upload_ack`.
+Opted-in clients wait for each acknowledgment with a separate inactivity
+timeout. Without opt-in, the only successful reply is the final
+`invoke_result`, correlated to the start frame's request ID.
 Read-back of large files: repeated `read_file` calls with `offset`/`length`,
 concatenate, verify SHA-256 client-side.
 

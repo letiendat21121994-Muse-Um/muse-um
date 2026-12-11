@@ -636,10 +636,12 @@ class PanelSession:
             "args": args, "total_chunks": total_chunks,
             "total_size": total_size, "sha256": msg.get("sha256"),
             "chunks": {},
+            "progress_acks": msg.get("progress_acks") is True,
         }
         log.info("chunked upload %s started (%d chunks)",
                  upload_id, total_chunks)
-        await self.send({"type": "chunked_upload_ack", "id": msg.get("id"), "upload_id": upload_id})
+        if self.uploads[upload_id]["progress_acks"]:
+            await self.send({"type": "chunked_upload_ack", "id": msg.get("id"), "upload_id": upload_id})
 
     async def handle_chunked_chunk(self, msg: dict) -> None:
         upload_id = msg.get("upload_id")
@@ -656,7 +658,8 @@ class PanelSession:
             await self.send_invoke_result(upload_id, False, None, "invalid upload chunk")
             return
         upload["chunks"][index] = data
-        await self.send({"type": "chunked_upload_ack", "id": msg.get("id"), "upload_id": upload_id})
+        if upload["progress_acks"]:
+            await self.send({"type": "chunked_upload_ack", "id": msg.get("id"), "upload_id": upload_id})
 
     async def handle_chunked_end(self, msg: dict) -> None:
         upload_id = msg.get("upload_id")
