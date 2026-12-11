@@ -83,14 +83,17 @@ class Auth:
             self.sessions.pop(key, None)
             return None
         account_id = record[0]
-        return account_id if not accounts[account_id]["revoked"] else None
+        account = accounts[account_id]
+        if account["revoked"] or (record[2] and record[2] not in account["token_hashes"]):
+            return None
+        return account_id
 
-    def start_session(self, account_id):
+    def start_session(self, account_id, token_hash=None):
         self._prune_sessions()
-        if len(self.sessions) >= 1024 or sum(aid == account_id for aid, _ in self.sessions.values()) >= 16:
+        if len(self.sessions) >= 1024 or sum(record[0] == account_id for record in self.sessions.values()) >= 16:
             return None
         token = secrets.token_urlsafe(32)
-        self.sessions[digest(token)] = (account_id, time.monotonic() + SESSION_TTL)
+        self.sessions[digest(token)] = (account_id, time.monotonic() + SESSION_TTL, token_hash)
         return self.cookie(token, SESSION_TTL)
 
     def cookie(self, token="", ttl=0):

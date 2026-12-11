@@ -1,0 +1,13 @@
+:root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+body { margin: 0; }
+main { margin: auto; max-width: 55rem; padding: 1rem; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+form, details { margin-block: 1rem; padding: 1rem; border: 1px solid #80808080; border-radius: .5rem; }
+label { display: block; margin-block: .5rem; }
+input, select, textarea, button { font: inherit; }
+button { cursor: pointer; padding: .3rem .6rem; }
+textarea { display: block; box-sizing: border-box; width: 100%; min-height: 5rem; }
+#messages { padding-left: 0; list-style: none; }
+#messages li { border-bottom: 1px solid #80808080; padding: .65rem 0; }
+#messages p { white-space: pre-wrap; overflow-wrap: anywhere; margin: .35rem 0; }
+#one-time { overflow-wrap: anywhere; }

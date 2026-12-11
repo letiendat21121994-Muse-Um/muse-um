@@ -524,7 +524,7 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
             if not state.auth.rate_limit("login-ip", _peer(connection), 60):
                 return _json_response(429, {"error": "too many attempts"})
             account_id = state.auth.account(state.accounts, token)
-            cookie = state.auth.start_session(account_id) if account_id else None
+            cookie = state.auth.start_session(account_id, _token_hash(token)) if account_id else None
             status = 200 if cookie else (429 if account_id else 401)
         if status != 200:
             return _json_response(status, {"error": "invalid credentials or rate limit"})
@@ -545,7 +545,7 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
         return _json_response(401, {"error": "login required"})
     role = state.accounts[actor]["role"]
     room_action = re.fullmatch(r"/api/rooms/([^/]+)/(messages|ack|members)", path)
-    admin_path = (path in {"/api/accounts", "/api/pair", "/api/revoke"}
+    admin_path = (path in {"/api/accounts", "/api/pair", "/api/revoke", "/api/tokens"}
                   or (path == "/api/rooms" and method == "POST")
                   or (path.startswith("/api/rooms/") and path.endswith("/invite")))
     if admin_path and role not in auth.ADMIN_ROLES:
@@ -611,8 +611,8 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
         if not isinstance(account_id, str) or account_id not in state.accounts:
             return _json_response(404, {"error": "account not found"})
         target = state.accounts[account_id]
-        if target["revoked"] or (target["role"] != "member" and actor != account_id
-                                 and not (role == "owner" and target["role"] == "admin")):
+        if target["role"] != "member" and actor != account_id and not (
+                role == "owner" and target["role"] == "admin"):
             return _json_response(403, {"error": "cannot pair that account"})
         if (not state.auth.rate_limit("issue-ip", _peer(connection), 30)
                 or not state.auth.rate_limit("issue-account", account_id, 5)):
@@ -628,6 +628,7 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
         state.pair_codes[code] = {
             "account_id": account_id,
             "expires_at": now + PAIR_TTL_SECONDS,
+            "recover": target["revoked"],
         }
         log.info("pair code created for %s", _short(account_id))
         return _json_response(200, {"code": code, "expires_in": PAIR_TTL_SECONDS})
@@ -686,9 +687,26 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
             return _json_response(404, {"error": "account not found"})
         if account["role"] == "owner" or (account["role"] == "admin" and role != "owner"):
             return _json_response(403, {"error": "cannot revoke that account"})
+        token_id = body.get("token_id")
+        if token_id is not None:
+            hashes = [value for value in account["token_hashes"] if _token_id(value) != token_id]
+            if len(hashes) == len(account["token_hashes"]):
+                return _json_response(404, {"error": "token not found"})
+            state.put_account(target, {**account, "token_hashes": hashes},
+                              event=_event("revoke_token", actor, account_id=target))
+            return _json_response(200, {"ok": True})
         state.put_account(target, {**account, "revoked": True, "token_hashes": []},
                           event=_event("revoke_account", actor, account_id=target))
+        _invalidate_account(state, target)
         return _json_response(200, {"ok": True})
+    if path == "/api/tokens" and method == "GET":
+        target = param("account_id")
+        account = state.accounts.get(target)
+        if account is None:
+            return _json_response(404, {"error": "account not found"})
+        if target != actor and account["role"] != "member" and role != "owner":
+            return _json_response(403, {"error": "cannot list tokens for that account"})
+        return _json_response(200, {"token_ids": [_token_id(value) for value in account["token_hashes"]]})
 
     # -- Unknown route / wrong method -----------------------------------------
     known_paths = {"/", "/health", "/api/accounts", "/api/pair",
@@ -766,6 +784,11 @@ def _authenticated(state, meta):
 
 def _connection_count(state, account_id):
     return sum(meta["account_id"] == account_id for meta in state.conn_meta.values())
+
+
+def _invalidate_account(state, account_id):
+    state.auth.sessions = {k: v for k, v in state.auth.sessions.items() if v[0] != account_id}
+    state.pair_codes = {k: v for k, v in state.pair_codes.items() if v["account_id"] != account_id}
 
 
 async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
@@ -900,6 +923,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
                           event=_event("revoke_account", account_id, account_id=account_id),
                           reply_socket=ws)
         meta.pop("token_id", None)
+        _invalidate_account(state, account_id)
         if session_id is not None:
             state.sessions.pop(session_id, None)
         meta["session_id"] = None
