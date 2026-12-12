@@ -21,10 +21,14 @@ daemon.log
 room-watch-state.json
 hooks.disabled
 *.log
+relay-state.json
+relay-state.json.v1.bak
+.relay-state.json.*.tmp
 
 # Local env / secrets
 .env
 .env.*
+windows-host.json
 
 # OS / editor
 .DS_Store

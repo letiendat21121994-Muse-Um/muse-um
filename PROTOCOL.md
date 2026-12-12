@@ -45,35 +45,61 @@ Responses echo the request `id`:
 - error: `{"type": "error", "id": ..., "code": "<CODE>", "message": "<text>"}`
 
 Error codes: `BAD_MESSAGE`, `APP_OFFLINE`, `TASK_NOT_FOUND`,
-`AUTH_REQUIRED`, `NOT_FOUND`, `FORBIDDEN`.
+`AUTH_REQUIRED`, `NOT_FOUND`, `FORBIDDEN`, `STATE_UNAVAILABLE`.
 Server pushes (no `id`): `{"type": "room_message", "room_id": ...,
 "message": {...}}`.
 
-## 3. Relay state (in-memory only; restart wipes rooms + history + sessions)
+## 3. Relay state
 
-- `accounts`: account_id → `{name, token}`
-- `pair_codes`: code → `{account_id, expires_at (epoch, +300s), used: bool}`
+- `accounts`: account_id → `{name, token_hashes}` (SHA-256 of random
+  login tokens; no plaintext login tokens on the Relay's disk).
 - `rooms`: room_id → `{name, members: set[account_id], messages: [msg...]}`
   msg = `{id, room_id, author_account_id, author_name, text,
   reply_to: <message_id|null>, ts: <epoch float>}`
+- `pair_codes`: code → `{account_id, expires_at (epoch, +300s), used: bool}`
 - `sessions`: session_id → `{account_id}`
 - `panel`: at most one Panel WS connection, with `root_id` and `root_dir`.
+
+Accounts and rooms load on startup from `RELAY_STATE_FILE` (default:
+`relay-state.json` at the checkout root). Changes are written atomically
+before a success response; failed writes return `STATE_UNAVAILABLE` (HTTP
+500 for HTTP mutations). Use one Relay per state file. A room retains the
+newest `RELAY_HISTORY_LIMIT` messages (default 500), in chronological order.
+Pair codes, live sessions and Panel roots are not persisted.
+
+Snapshot version 2 adds `role` (`owner`, `admin`, `member`), `revoked`
+and `created_at` (epoch seconds or null) to accounts. Version 1 accounts
+migrate as members with their existing tokens. Startup leaves the file
+unchanged; the first write preserves it as `<state-file>.v1.bak`
+without overwriting an existing backup. Each room tracks
+`last_seq`, a monotonically increasing counter not affected by trimming,
+and the per-account `acks` and `idempotency` indexes. Migration numbers
+retained messages from 1 in chronological order. The append-only
+`audit` list includes action, actor/target IDs and timestamp, never
+tokens or pair codes. It retains the latest `RELAY_AUDIT_LIMIT` events
+(default 5000). Legacy anonymous HTTP administration has no actor ID.
+
+Pairing issues a fresh token and can recover an account after `close`.
+The latest `RELAY_MAX_TOKENS_PER_ACCOUNT` tokens (default 5) stay valid;
+the oldest is revoked on overflow. Internally each token has a stable
+ID derived separately from its hash, allowing a token to be identified
+without exposing the credential or its stored hash.
 
 ## 4. Client → Relay messages
 
 | type | fields | result |
 |---|---|---|
-| `pair` | `code` | `{account_id, account_name, token}` — code is one-time, 5 min expiry; invalid/expired/used → `BAD_MESSAGE`. Token is returned ONLY here. |
+| `pair` | `code` | `{account_id, account_name, token}` — code is one-time, 5 min expiry; invalid/expired/used → `BAD_MESSAGE`. Redeeming a code issues a fresh token; older tokens are subject to the account cap above. |
 | `login` | `token`, `via_account_login` (bool) | `{session_id, account_id, account_name, via_account_login}`. Requires Panel online, else `APP_OFFLINE`. Unknown token → `AUTH_REQUIRED`. |
 | `room_create` | `name` (optional) | `{room_id}` |
 | `room_invite` | `room_id`, `account_id` | `{ok: true}` — `NOT_FOUND` if room/account unknown. |
 | `room_join` | `room_id` | `{room_id, members: [{account_id, name}]}` — session joins the room; required before posting. |
 | `room_post` | `room_id`, `text` | `{message_id}` — broadcast `room_message` to all joined sessions. Must have joined → else `BAD_MESSAGE`. |
-| `room_reply` | `room_id`, `reply_to`, `text` | `{message_id}` — `reply_to` MUST exist in the room history, else `BAD_MESSAGE` (old-session IDs are not valid). |
-| `room_list` | `room_id`, `limit` | `{messages: [...]}` — **OLDEST `limit` messages** (first N chronologically), NOT the newest. |
+| `room_reply` | `room_id`, `reply_to`, `text` | `{message_id}` — `reply_to` MUST still exist in the room's retained history, else `BAD_MESSAGE`. |
+| `room_list` | `room_id`, `limit` | `{messages: [...]}` — **OLDEST `limit` retained messages** (first N chronologically), NOT the newest. |
 | `room_members` | `room_id` | `{members: [{account_id, name}]}` |
 | `invoke` | `root_id`, `tool`, `args` (object) | See §6. |
-| `close` | — | `{ok: true}` — destroys the session (removes token from Relay RAM). Client must never call this on a live session. |
+| `close` | — | `{ok: true}` — destroys the session and revokes all login tokens for the account, including after a Relay restart. Client must never call this on a live session. |
 | `ping` | — | `{type: "pong"}` (result type is `pong`, not `ping_result`). |
 
 Task API: any `task_*` type → error `TASK_NOT_FOUND` (the group locks
@@ -192,8 +218,8 @@ concatenate, verify SHA-256 client-side.
   `pending_room_messages`, `root_id` (may be "" even when a root works —
   the real check is a live invoke, §8.3 of the guide).
 - `room post --text <t>` — via daemon; prints `post_id`.
-- `room reply --id <msg> --text <t>` — via daemon; old-session IDs fail
-  with BAD_MESSAGE (expected).
+- `room reply --id <msg> --text <t>` — via daemon; IDs outside the
+  retained history fail with `BAD_MESSAGE`.
 - `room list --limit N` — reads `room-queue.jsonl`; returns N OLDEST.
 - `room create --name <n>` / `room join --room-id <id>` /
   `room invite --room-id <id> --account-id <id>` — via daemon (or direct
@@ -243,9 +269,10 @@ Why step 4 can still show `room_joined: true` after the session file
 was moved away: the daemon remembers its last room in
 `daemon-status.json` (rewritten on every join and every incoming room
 message) and re-joins that room on startup when `session.json` has no
-room. If the Relay was restarted the room is gone, the join fails, and
-the daemon stays logged in without a room (expected — join the new
-room and announce pending work again).
+room. After a Relay restart, the daemon automatically logs in with its
+saved account token when the Panel is back online and rejoins the same room.
+If the saved room is missing (for example, a different state file was used),
+the daemon stays logged in without a room.
 
 ## 14. Panel web UI (app/static/)
 

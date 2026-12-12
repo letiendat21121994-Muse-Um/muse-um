@@ -1,0 +1,5 @@
+{
+  "RELAY_HOST": "<host Tailscale IPv4>",
+  "RELAY_PORT": 8000,
+  "MUSE_UM_ROOT_DIR": "<absolute path to shared folder>"
+}
