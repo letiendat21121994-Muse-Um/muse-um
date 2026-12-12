@@ -1,5 +1,10 @@
 {
   "RELAY_HOST": "<host Tailscale IPv4>",
   "RELAY_PORT": 8000,
+  "RELAY_WEB_ORIGIN": "https://<host-tailnet-DNS-name>:8000",
+  "RELAY_TLS_CERT": "<absolute path to host TLS certificate>",
+  "RELAY_TLS_KEY": "<absolute path to host TLS private key>",
+  "MUSE_UM_RELAY_URL": "https://<host-tailnet-DNS-name>:8000",
+  "RELAY_PANEL_KEY": "<random Panel capability, 32 characters or more>",
   "MUSE_UM_ROOT_DIR": "<absolute path to shared folder>"
 }

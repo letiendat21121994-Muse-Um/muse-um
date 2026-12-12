@@ -100,6 +100,9 @@ class RelayClient:
 
     async def connect(self) -> None:
         kwargs: dict = {"max_size": MAX_FRAME_SIZE}
+        invoke_key = os.environ.get("RELAY_INVOKE_KEY")
+        if invoke_key:
+            kwargs["additional_headers"] = {"X-Muse-Invoke": invoke_key}
         proxy_override = os.environ.get(PROXY_ENV, "").strip()
         if proxy_override:
             kwargs["proxy"] = proxy_override
@@ -208,47 +211,35 @@ class RelayClient:
         self._pending[req_id] = fut
         if msg_type == "invoke":
             self._invoke_waiters.append(fut)
-        await self.ws.send(json.dumps(payload))
         try:
-            msg = await asyncio.wait_for(fut, timeout=timeout)
+            async with asyncio.timeout(timeout):
+                await self.ws.send(json.dumps(payload))
+                msg = await fut
         except asyncio.TimeoutError as exc:
+            raise RelayError("APP_OFFLINE", f"timed out waiting for {msg_type}") from exc
+        except websockets.exceptions.ConnectionClosed as exc:
+            raise RelayError("APP_OFFLINE", "Relay connection closed") from exc
+        finally:
             self._pending.pop(req_id, None)
             if fut in self._invoke_waiters:
                 self._invoke_waiters.remove(fut)
-            raise RelayError("APP_OFFLINE", f"timed out waiting for {msg_type}") from exc
-        if fut in self._invoke_waiters:
-            self._invoke_waiters.remove(fut)
         if msg.get("type") == "error":
             raise RelayError(
                 str(msg.get("code", "BAD_MESSAGE")), str(msg.get("message", ""))
             )
         return msg
 
-    async def send_message(self, msg_type: str, **fields) -> str:
-        """Send a message without waiting for a reply. Returns its id."""
-        if self.ws is None:
-            raise RelayError("APP_OFFLINE", "not connected to the Relay")
-        req_id = "req_" + secrets.token_hex(8)
-        await self.ws.send(json.dumps({"type": msg_type, "id": req_id, **fields}))
-        return req_id
-
-    async def wait_invoke_result(self, timeout: float = 120.0) -> dict:
-        """Wait for the next ``invoke_result`` (chunked-upload replies)."""
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._invoke_waiters.append(fut)
-        try:
-            msg = await asyncio.wait_for(fut, timeout=timeout)
-        except asyncio.TimeoutError as exc:
-            if fut in self._invoke_waiters:
-                self._invoke_waiters.remove(fut)
-            raise RelayError(
-                "APP_OFFLINE", "timed out waiting for invoke_result"
-            ) from exc
-        if msg.get("type") == "error":
-            raise RelayError(
-                str(msg.get("code", "BAD_MESSAGE")), str(msg.get("message", ""))
-            )
-        return msg
+    async def upload(self, frames, timeout: float) -> dict:
+        """Wait at most timeout seconds for progress on each upload frame."""
+        for frame in frames:
+            msg_type = frame["type"]
+            fields = {key: value for key, value in frame.items() if key != "type"}
+            reply = await self.request(msg_type, timeout=timeout, **fields)
+            if reply.get("type") == "invoke_result":
+                return reply
+            if reply.get("type") != "chunked_upload_ack" or msg_type == "chunked_upload_end":
+                raise RelayError("BAD_MESSAGE", f"unexpected reply to {msg_type}")
+        raise RelayError("BAD_MESSAGE", "missing chunked upload result")
 
     # -- Relay API (PROTOCOL.md §4) ------------------------------------
     async def pair(self, code: str) -> dict:

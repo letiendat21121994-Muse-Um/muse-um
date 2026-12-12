@@ -636,24 +636,30 @@ class PanelSession:
             "args": args, "total_chunks": total_chunks,
             "total_size": total_size, "sha256": msg.get("sha256"),
             "chunks": {},
+            "progress_acks": msg.get("progress_acks") is True,
         }
         log.info("chunked upload %s started (%d chunks)",
                  upload_id, total_chunks)
+        if self.uploads[upload_id]["progress_acks"]:
+            await self.send({"type": "chunked_upload_ack", "id": msg.get("id"), "upload_id": upload_id})
 
     async def handle_chunked_chunk(self, msg: dict) -> None:
-        upload = self.uploads.get(msg.get("upload_id"))
+        upload_id = msg.get("upload_id")
+        upload = self.uploads.get(upload_id)
         if upload is None:
-            log.warning("chunk for unknown upload_id; ignored")
+            await self.send_invoke_result(upload_id, False, None, "unknown upload_id")
             return
         try:
             index = int(msg.get("index"))
             data = base64.b64decode(msg.get("data_base64", ""),
                                     validate=True)
         except Exception:
-            log.warning("bad chunk for upload %s; ignored",
-                        msg.get("upload_id"))
+            self.uploads.pop(upload_id, None)
+            await self.send_invoke_result(upload_id, False, None, "invalid upload chunk")
             return
         upload["chunks"][index] = data
+        if upload["progress_acks"]:
+            await self.send({"type": "chunked_upload_ack", "id": msg.get("id"), "upload_id": upload_id})
 
     async def handle_chunked_end(self, msg: dict) -> None:
         upload_id = msg.get("upload_id")
@@ -755,10 +761,15 @@ async def main_async() -> int:
 
     backoff = 1.0
     ever_connected = False
+    panel_key = os.environ.get("RELAY_PANEL_KEY")
+    if not panel_key:
+        log.error("RELAY_PANEL_KEY is required")
+        return 2
     while True:
         try:
             async with websockets.connect(ws_url,
-                                          max_size=MAX_FRAME) as ws:
+                                          max_size=MAX_FRAME,
+                                          additional_headers={"X-Muse-Panel": panel_key}) as ws:
                 session = PanelSession(ws, sandbox, name)
                 await session.hello()
                 if ever_connected:

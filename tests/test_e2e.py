@@ -84,6 +84,7 @@ import json
 import os
 import random
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -109,6 +110,9 @@ BAD_ROOT_RE = re.compile(
 )
 
 KEEP_LOGS = "--keep-logs" in sys.argv
+PANEL_KEY = secrets.token_urlsafe(32)
+INVOKE_KEY = secrets.token_urlsafe(32)
+admin_token = None
 
 # ---------------------------------------------------------------- steps ---
 results: list[tuple[str, bool, str]] = []
@@ -142,10 +146,14 @@ def tail(text: str, n: int = 300) -> str:
 
 # ---------------------------------------------------------------- http ----
 def http_json(method: str, path: str, body: dict | None = None,
-              timeout: float = 10.0) -> tuple[int, dict]:
+              timeout: float = 10.0, *, authenticated=True, headers=None) -> tuple[int, dict]:
     url = RELAY_URL + path
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
+    if authenticated and admin_token:
+        req.add_header("Authorization", f"Bearer {admin_token}")
+    for key, value in (headers or {}).items():
+        req.add_header(key, value)
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
@@ -204,6 +212,7 @@ def client_env(state_dir: Path) -> dict:
     env = dict(os.environ)
     env["MUSE_UM_RELAY_URL"] = RELAY_URL
     env["MUSE_UM_STATE_DIR"] = str(state_dir)
+    env["RELAY_INVOKE_KEY"] = INVOKE_KEY
     return env
 
 
@@ -323,7 +332,8 @@ async def ws_login_and_invoke(token: str, root_id: str, tool: str,
     (login_result, invoke_reply). The WS session is throwaway: the socket is
     simply closed afterwards (no `close` on the live daemon sessions)."""
     import websockets
-    async with websockets.connect(WS_URL, max_size=1_048_576) as ws:
+    async with websockets.connect(WS_URL, max_size=1_048_576,
+                                  additional_headers={"X-Muse-Invoke": INVOKE_KEY}) as ws:
         login = await _ws_rpc(ws, {"type": "login", "id": "t-login",
                                    "token": token, "via_account_login": True})
         await ws.send(json.dumps({"type": "invoke", "id": "t-invoke",
@@ -378,6 +388,7 @@ async def ws_close_account(token, state_path):
 
 # ---------------------------------------------------------------- main ----
 def main() -> int:
+    global admin_token
     tmp = Path(tempfile.mkdtemp(prefix="muse-um-e2e-"))
     root_dir = tmp / "demo-root"
     root_dir.mkdir()
@@ -403,7 +414,12 @@ def main() -> int:
         relay_state_path = tmp / "relay-state.json"
         relay_env = dict(os.environ, RELAY_HOST="127.0.0.1", PYTHONPATH=str(REPO_ROOT),
                          RELAY_STATE_FILE=str(relay_state_path), RELAY_HISTORY_LIMIT="6",
-                         RELAY_MAX_TOKENS_PER_ACCOUNT="2", RELAY_AUDIT_LIMIT="3")
+                         RELAY_MAX_TOKENS_PER_ACCOUNT="2", RELAY_AUDIT_LIMIT="3",
+                         RELAY_PANEL_KEY=PANEL_KEY, RELAY_INVOKE_KEY=INVOKE_KEY,
+                         RELAY_WEB_ORIGIN=RELAY_URL, RELAY_WEB_ALLOW_HTTP="1")
+        bootstrap = subprocess.run([PY, "-m", "relay.bootstrap", "owner", "--name", "E2E owner"],
+                                   env=relay_env, capture_output=True, text=True, check=True)
+        admin_token = bootstrap.stdout.split("Token (shown once): ", 1)[1].strip()
         relay = start_proc(relay_argv, relay_env, log_dir / "relay.log")
         ok = bool(wait_for(
             lambda: http_json("GET", "/health")[0] == 200, 30, 0.5))
@@ -437,7 +453,7 @@ def main() -> int:
                  "MUSE_UM_TEST_PANEL_CMD) — Panel not built yet")
             return summary()
         env = dict(os.environ, MUSE_UM_ROOT_DIR=str(root_dir),
-                   MUSE_UM_RELAY_URL=RELAY_URL, PYTHONPATH=str(REPO_ROOT))
+                   MUSE_UM_RELAY_URL=RELAY_URL, PYTHONPATH=str(REPO_ROOT), RELAY_PANEL_KEY=PANEL_KEY)
         panel = start_proc(panel_argv, env, log_dir / "panel.log")
         ok = bool(wait_for(
             lambda: http_json("GET", "/api/status")[1].get("panel_online") is True,
@@ -450,7 +466,7 @@ def main() -> int:
         # --- 3. Two accounts + pair codes via HTTP API --------------------
         accounts = {}
         for name in ("Demo A", "Demo B"):
-            code_http, acc = http_json("POST", "/api/accounts", {"name": name})
+            code_http, acc = http_json("POST", "/api/accounts", {"name": name, "role": "admin"})
             good = code_http == 200 and acc.get("account_id", "").startswith("acc_") \
                 and acc.get("token")
             step(f"create account {name} via POST /api/accounts", good,
@@ -829,6 +845,66 @@ def main() -> int:
         digest = hashlib.sha256(payload).hexdigest()
         local_big = tmp / "big.bin"
         local_big.write_bytes(payload)
+        upload_timing = subprocess.run([PY, "-c", '''
+import asyncio
+import json
+from tools.muse_client.client import RelayClient, RelayError
+
+async def check():
+    client = RelayClient("http://127.0.0.1:8000")
+    class Socket:
+        stalled = False
+        async def send(self, raw):
+            frame = json.loads(raw)
+            if not self.stalled:
+                await asyncio.sleep(0.06)
+                kind = "invoke_result" if frame["type"] == "chunked_upload_end" else "chunked_upload_ack"
+                client._dispatch({"type": kind, "id": frame["id"]})
+
+    client.ws = Socket()
+    frames = [{"type": "chunked_upload_start"}, {"type": "chunked_upload_chunk"},
+              {"type": "chunked_upload_chunk"}, {"type": "chunked_upload_end"}]
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    result = await client.upload(frames, timeout=0.17)
+    assert result["type"] == "invoke_result" and loop.time() - start > 0.17
+    client.ws.stalled = True
+    try:
+        await client.upload(frames, timeout=0.05)
+    except RelayError as exc:
+        assert exc.code == "APP_OFFLINE" and "chunked_upload_start" in exc.message
+    else:
+        raise AssertionError("stalled upload didn't time out")
+
+asyncio.run(check())
+'''], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=5)
+        step("chunked upload timeout resets on progress and still detects stalled replies",
+             upload_timing.returncode == 0, tail(upload_timing.stderr))
+
+        async def legacy_upload():
+            import websockets
+
+            async with websockets.connect(WS_URL, additional_headers={"X-Muse-Invoke": INVOKE_KEY}) as ws:
+                await _ws_rpc(ws, {"type": "login", "id": "legacy-login", "token": acc_a["token"]})
+                upload_id = "upl_" + secrets.token_hex(8)
+                content = b"legacy upload"
+                frames = [
+                    {"type": "chunked_upload_start", "id": "legacy-start", "tool": "write_file",
+                     "args": {"path": "legacy.bin", "mode": "create"}, "total_chunks": 1,
+                     "total_size": len(content), "sha256": hashlib.sha256(content).hexdigest()},
+                    {"type": "chunked_upload_chunk", "id": "legacy-chunk", "index": 0,
+                     "data_base64": base64.b64encode(content).decode()},
+                    {"type": "chunked_upload_end", "id": "legacy-end"},
+                ]
+                for frame in frames:
+                    await ws.send(json.dumps({**frame, "upload_id": upload_id}))
+                first = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                return (first.get("type") == "invoke_result" and first.get("ok") is True
+                        and first.get("id") == "legacy-start"
+                        and (root_dir / "legacy.bin").read_bytes() == content)
+
+        step("legacy chunked upload gets its final result first, correlated to start",
+             asyncio.run(legacy_upload()))
         r = run_client(state_a, "invoke", "--tool", "write_file", "--args",
                        json.dumps({"path": "big.bin", "mode": "create"}),
                        "--chunked-file", str(local_big), timeout=120.0)
@@ -852,7 +928,8 @@ def main() -> int:
         async def _read_back() -> bytes:
             import websockets
             chunks = []
-            async with websockets.connect(WS_URL, max_size=1_048_576) as ws:
+            async with websockets.connect(WS_URL, max_size=1_048_576,
+                                          additional_headers={"X-Muse-Invoke": INVOKE_KEY}) as ws:
                 await _ws_rpc(ws, {"type": "login", "id": "rb-login",
                                    "token": acc_a["token"],
                                    "via_account_login": True})
@@ -1176,7 +1253,8 @@ print(json.dumps(checks))
                             for acc in (acc_a, acc_b))):
             return summary()
         _, accounts_before = http_json("GET", "/api/accounts")
-        _, rooms_before = http_json("GET", "/api/rooms")
+        room_headers = {"Authorization": "Bearer " + acc_a["token"]}
+        _, rooms_before = http_json("GET", "/api/rooms", authenticated=False, headers=room_headers)
         pid_before = (state_b / "daemon.pid").read_text()
         session_before = json.loads(session_path.read_text())["session_id"]
         token_before = (state_b / "account.token").read_bytes()
@@ -1190,7 +1268,7 @@ print(json.dumps(checks))
             return summary()
         step("Relay restores account details, room names and membership",
              http_json("GET", "/api/accounts") == (200, accounts_before)
-             and http_json("GET", "/api/rooms") == (200, rooms_before))
+             and http_json("GET", "/api/rooms", authenticated=False, headers=room_headers) == (200, rooms_before))
         step("an unused pair code is invalid after Relay restart",
              asyncio.run(ws_pair_code_rejected(pending_pair["code"])))
         step("saved original token sees identical retained Relay history after restart",
@@ -1246,6 +1324,147 @@ print(json.dumps(checks))
              and asyncio.run(ws_credential("login", token=revived)).get("account_id") == rotate["account_id"])
         saved_audit = json.loads(relay_state_path.read_text())["audit"]
         step("audit retains only latest configured events", len(saved_audit) == 3)
+
+        admin_endpoints = ["/api/accounts", "/api/pair", "/api/rooms",
+                           f"/api/rooms/{room_id}/invite", "/api/revoke"]
+        step("all administrative mutations require credentials",
+             all(http_json("POST", path, {}, authenticated=False)[0] == 401
+                 for path in admin_endpoints))
+        member_headers = {"Authorization": "Bearer " + revived}
+        step("member cannot perform administrative mutations",
+             all(http_json("POST", path, {}, authenticated=False, headers=member_headers)[0] == 403
+                 for path in admin_endpoints))
+        _, owner_rooms = http_json("GET", "/api/rooms")
+        all_status, all_rooms = http_json("GET", "/api/rooms?scope=all")
+        step("only administrators can list all rooms and invite themselves into a pre-existing room",
+             http_json("GET", "/api/rooms?scope=all", authenticated=False)[0] == 401
+             and http_json("GET", "/api/rooms?scope=all", authenticated=False, headers=member_headers)[0] == 403
+             and all_status == 200 and room_id in {entry["room_id"] for entry in all_rooms}
+             and room_id not in {entry["room_id"] for entry in owner_rooms}
+             and http_json("POST", f"/api/rooms/{room_id}/invite",
+                           {"account_id": accounts_before[0]["account_id"]})[0] == 200
+             and room_id in {entry["room_id"] for entry in http_json("GET", "/api/rooms")[1]})
+        _, denied = asyncio.run(ws_login_and_invoke(revived, "", "read_file", {}))
+        step("member cannot invoke even with private capability", denied.get("code") == "FORBIDDEN")
+
+        denied_state = tmp / "denied-room"
+        denied_state.mkdir()
+        _, denied_pair = http_json("POST", "/api/pair", {"account_id": rotate["account_id"]})
+        paired = run_client(denied_state, "pair", "--code", denied_pair["code"])
+        denied_session = denied_state / "session.json"
+        denied_session.write_text(json.dumps({"room_id": room_id, "last_room_id": room_id}))
+        try:
+            started = run_client(denied_state, "daemon", "start")
+            connected = wait_for(lambda: daemon_connected(denied_state), 10)
+            saved = json.loads(denied_session.read_text())
+            step("daemon connects and drops saved room when Relay denies membership",
+                 paired.returncode == started.returncode == 0 and bool(connected)
+                 and saved.get("room_id") is None and saved.get("last_room_id") is None)
+            denied_upload = run_client(
+                denied_state, "invoke", "--tool", "write_file",
+                "--args", '{"path":"denied.bin","mode":"create"}',
+                "--chunked-file", str(denied_session), timeout=8)
+            step("chunked upload reports Relay denial immediately",
+                 denied_upload.returncode != 0 and "FORBIDDEN" in denied_upload.stderr)
+        finally:
+            run_client(denied_state, "daemon", "stop")
+
+        origin = {"Origin": RELAY_URL}
+        login_req = urllib.request.Request(
+            RELAY_URL + "/api/session", json.dumps({"token": acc_a["token"]}).encode(),
+            {"Content-Type": "application/json", **origin})
+        with urllib.request.urlopen(login_req, timeout=10) as response:
+            cookie = response.headers["Set-Cookie"]
+        browser = {**origin, "Cookie": cookie.split(";", 1)[0]}
+        step("browser token login yields HttpOnly SameSite cookie and rejects foreign mutations",
+             "HttpOnly" in cookie and "SameSite=Strict" in cookie
+             and http_json("POST", f"/api/rooms/{room_id}/ack", {"seq": 1},
+                           authenticated=False, headers={**browser, "Origin": "https://other.invalid"})[0] == 403)
+
+        async def web_socket_permissions():
+            import websockets
+            ws_headers = {"Cookie": browser["Cookie"], "X-Muse-Invoke": INVOKE_KEY}
+            async with websockets.connect(WS_URL + "/ws", origin=RELAY_URL,
+                                          additional_headers=ws_headers) as ws:
+                rejected = await _ws_rpc(ws, {"type": "invoke", "id": "web-invoke"})
+            try:
+                async with websockets.connect(WS_URL + "/ws", origin="https://other.invalid",
+                                              additional_headers=ws_headers):
+                    foreign = False
+            except websockets.exceptions.InvalidStatus as exc:
+                foreign = exc.response.status_code == 403
+            return rejected.get("code") == "FORBIDDEN", foreign
+
+        denied, foreign = asyncio.run(web_socket_permissions())
+        step("web admin cannot invoke even with private capability", denied)
+        step("WebSocket rejects an authenticated cookie from an unapproved Origin", foreign)
+
+        async def preauth_limits():
+            import websockets
+            from contextlib import AsyncExitStack
+
+            async with AsyncExitStack() as stack:
+                pending = [await stack.enter_async_context(websockets.connect(WS_URL))
+                           for _ in range(4)]
+                try:
+                    async with websockets.connect(WS_URL):
+                        limited = False
+                except websockets.exceptions.InvalidStatus as exc:
+                    limited = exc.response.status_code == 503
+                async with websockets.connect(WS_URL + "/ws", origin=RELAY_URL,
+                                              additional_headers={"Cookie": browser["Cookie"]}) as ws:
+                    pong = await _ws_rpc(ws, {"type": "ping", "id": "reserved-slot"})
+                async def keep_sending(ws):
+                    try:
+                        while True:
+                            await ws.send('{"type":"ping"}')
+                            await ws.recv()
+                            await asyncio.sleep(0.25)
+                    except websockets.exceptions.ConnectionClosed:
+                        return ws.close_code == 1008 and ws.close_reason == "authentication timeout"
+
+                expired = await asyncio.wait_for(keep_sending(pending[0]), 13)
+                return limited and pong.get("type") == "pong", expired
+
+        limited, expired = asyncio.run(preauth_limits())
+        step("pre-auth IP limit leaves capacity for a cookie-authenticated socket", limited)
+        step("pre-auth deadline expires despite continuous application pings", expired)
+
+        messages_path = f"/api/rooms/{room_id}/messages"
+        before = asyncio.run(ws_room_history(acc_a["token"], room_id))[-1]["seq"]
+        def history_page(query):
+            return http_json("GET", messages_path + query, authenticated=False, headers=browser)
+
+        latest_status, latest = history_page("?limit=2")
+        payload = {"text": "web post after restart", "idempotency_key": "web-e2e-retry",
+                   "reply_to": retained[-1]["id"]}
+        created = http_json("POST", messages_path, payload, authenticated=False, headers=browser)
+        retry = http_json("POST", messages_path, payload, authenticated=False, headers=browser)
+        status, page = http_json("GET", messages_path + f"?since_seq={before}",
+                                authenticated=False, headers=browser)
+        step("web retry is idempotent and cursor returns only the new post with next seq after restart",
+             created[0] == retry[0] == status == 200 and created[1]["id"] == retry[1]["id"]
+             and page["next_seq"] == before + 1 and len(page["messages"]) == 1
+             and page["messages"][0]["reply_to"] == retained[-1]["id"])
+        older_status, older = history_page(f"?before_seq={latest['messages'][0]['seq']}&limit=2")
+        oldest_status, oldest_page = history_page(f"?before_seq={older['messages'][0]['seq']}&limit=2")
+        step("web history opens newest, pages backward to the retained boundary, and polls independently",
+             latest_status == older_status == oldest_status == status == 200
+             and [message["seq"] for message in latest["messages"]] == [before - 1, before]
+             and [message["seq"] for message in older["messages"]] == [before - 3, before - 2]
+             and oldest_page["messages"][0]["seq"] == oldest_page["first_seq"]
+             and [message["seq"] for message in page["messages"]] == [latest["next_seq"] + 1]
+             and history_page("?before_seq=6&since_seq=0")[0] == 400)
+        step("web history includes the reply parent context when the parent is outside the poll page",
+             page.get("reply_context", {}).get(retained[-1]["id"], {}).get("author_name")
+             == retained[-1]["author_name"])
+        ack = http_json("POST", f"/api/rooms/{room_id}/ack", {"seq": before + 1},
+                        authenticated=False, headers=browser)
+        step("room acknowledgment is persisted", ack == (200, {"ack_seq": before + 1})
+             and json.loads(relay_state_path.read_text())["rooms"][room_id]["acks"][acc_a["account_id"]] == before + 1)
+        step("logging out invalidates the browser cookie",
+             http_json("POST", "/api/logout", {}, authenticated=False, headers=browser)[0] == 200
+             and http_json("GET", "/api/session", authenticated=False, headers=browser)[0] == 401)
 
         return summary()
     finally:

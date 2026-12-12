@@ -74,30 +74,17 @@ async def upload_chunked(
     sha256 = sha256_file(local_path)
     upload_id = "upl_" + secrets.token_hex(8)
 
-    await client.send_message(
-        "chunked_upload_start",
-        upload_id=upload_id,
-        tool="write_file",
-        args={"path": remote_path, "mode": mode},
-        total_chunks=total_chunks,
-        total_size=total_size,
-        sha256=sha256,
-    )
-    for index, block in iter_file_chunks(local_path):
-        await client.send_message(
-            "chunked_upload_chunk",
-            upload_id=upload_id,
-            index=index,
-            data_base64=base64.b64encode(block).decode("ascii"),
-        )
-    await client.send_message("chunked_upload_end", upload_id=upload_id)
-    result = await client.wait_invoke_result(timeout=timeout)
-    if result.get("invoke_id") not in (None, upload_id) and result.get(
-        "upload_id"
-    ) not in (None, upload_id):
-        # Result for a different upload; still return it, caller decides.
-        pass
-    return result
+    def frames():
+        yield {"type": "chunked_upload_start", "upload_id": upload_id,
+               "progress_acks": True,
+               "tool": "write_file", "args": {"path": remote_path, "mode": mode},
+               "total_chunks": total_chunks, "total_size": total_size, "sha256": sha256}
+        for index, block in iter_file_chunks(local_path):
+            yield {"type": "chunked_upload_chunk", "upload_id": upload_id,
+                   "index": index, "data_base64": base64.b64encode(block).decode("ascii")}
+        yield {"type": "chunked_upload_end", "upload_id": upload_id}
+
+    return await client.upload(frames(), timeout)
 
 
 def _decode_read_result(result: dict) -> bytes:

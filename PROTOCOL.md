@@ -17,10 +17,8 @@ written parts interoperate. Do NOT invent other message types or field names.
   `MUSE_UM_RELAY_URL is not set`. Never silently default to 127.0.0.1.
   The HTTP(S) URL is converted to ws(s) by replacing the scheme
   (`http` → `ws`, `https` → `wss`).
-- Relay bind: `RELAY_HOST` env, default `127.0.0.1`. Bind `0.0.0.0` ONLY
-  when env `RELAY_ALLOW_PUBLIC_BIND` is set to `1`/`true`; otherwise the
-  Relay MUST refuse to start when `RELAY_HOST=0.0.0.0`. Check in both
-  `relay/config.py` and `relay/main.py`.
+- Relay bind: `RELAY_HOST` env, default `127.0.0.1`. Only loopback and
+  Tailscale IPv4/IPv6 addresses are accepted; no wildcard/public bind.
 
 ## 1. IDs (all generated live with `secrets`; never hard-code examples)
 
@@ -163,7 +161,11 @@ Upload (`invoke --tool write_file --chunked-file <local-path>`):
    (256 KiB raw per chunk → ≈342 KiB base64, under the 1 MB frame limit).
 3. client → `chunked_upload_end` `{upload_id}` → Panel assembles, verifies
    SHA-256, writes the file, replies `invoke_result` for the upload_id.
-Relay forwards these three types to the Panel connection unchanged.
+If the start frame includes `progress_acks: true`, the Panel acknowledges
+a successful start and each accepted chunk with `chunked_upload_ack`.
+Opted-in clients wait for each acknowledgment with a separate inactivity
+timeout. Without opt-in, the only successful reply is the final
+`invoke_result`, correlated to the start frame's request ID.
 Read-back of large files: repeated `read_file` calls with `offset`/`length`,
 concatenate, verify SHA-256 client-side.
 
@@ -175,20 +177,37 @@ concatenate, verify SHA-256 client-side.
   AND after resolving symlinks the target MUST stay inside `root_dir`).
 - Violation → error `FORBIDDEN` with message `path escapes sandbox`.
 
-## 9. HTTP API (Relay, used by the Panel web UI)
+## 9. Relay HTTP API
 
 - `GET /health` → 200 `{"status":"ok","panel_online":bool,
   "accounts":n,"rooms":n}`.
-- `GET /` → Panel UI `index.html`; `GET /static/<file>` → static assets.
-- `POST /api/accounts` `{name}` → `{account_id, name, token}`
+- `GET /` → room UI `index.html`; `GET /static/<file>` → static assets.
+- `POST /api/session` accepts either `{code}` or `{token}`, returns an
+  HttpOnly, SameSite=Strict session cookie (Secure by default). A browser's
+  POST must have the configured Origin. `POST /api/logout` revokes the
+  session. Non-browser HTTP clients may use `Authorization: Bearer <token>`.
+- Account, pair and room administration requires owner/admin (401 without
+  credentials; 403 without the role). Only the owner can create an admin.
+- `POST /api/accounts` `{name, role?}` → `{account_id, name, token, role}`
   (token shown ONCE; the UI must tell the operator to copy it now).
-- `GET /api/accounts` → `[{account_id, name}]` (never tokens).
+- `GET /api/accounts` → `[{account_id, name, role, revoked}]` (never tokens).
 - `POST /api/pair` `{account_id}` → `{code, expires_in: 300}`.
-- `GET /api/rooms` → `[{room_id, name, members:[...], message_count}]`.
+- `GET /api/rooms` lists rooms the requesting account belongs to.
+  Owner/admin may use `?scope=all` to list all room IDs and names for invitations.
 - `POST /api/rooms` `{name, member_ids?}` → `{room_id}`.
 - `POST /api/rooms/<room_id>/invite` `{account_id}` → `{ok:true}`.
-- `GET /api/status` → `{panel_online, root_active: bool, accounts, rooms}`
-  — NEVER include the root_id value or any token.
+- `POST /api/revoke` accepts `{account_id, token_id?}`. List token IDs
+  with `GET /api/tokens?account_id=...` (never returns tokens or hashes).
+- Members of a room may read `GET /api/rooms/<id>/members` and
+  `GET /api/rooms/<id>/messages` (latest page). Use exclusive
+  `before_seq` for older pages or exclusive `since_seq` for new messages;
+  `limit` defaults to 50. Messages within a page are in ascending order.
+  The page includes `first_seq`, `next_seq`, `last_seq`, `ack_seq`, and
+  `reply_context` when a reply's parent is still retained.
+  `POST /api/rooms/<id>/ack` with `{seq}` advances the persisted ack.
+  `POST /api/rooms/<id>/messages` with `{text, reply_to?, idempotency_key}`
+  returns `{id, seq}` and does not duplicate a retry with the same key.
+- `GET /api/status` → `{panel_online}` (no root_id or token).
 
 ## 10. Client local state (`~/.cache/muse-um/`, or `$MUSE_UM_STATE_DIR`)
 
@@ -274,12 +293,15 @@ saved account token when the Panel is back online and rejoins the same room.
 If the saved room is missing (for example, a different state file was used),
 the daemon stays logged in without a room.
 
-## 14. Panel web UI (app/static/)
+## 14. Phòng Chung web UI (app/static/)
 
-Single-page Control Center: Relay status (`/api/status`), create account,
-create pair code (8 chars, 5 min), list accounts, list rooms, create room,
-invite account to room, root status (active/inactive ONLY — never show the
-root_id value). Pure HTML + vanilla JS, no build step, no external CDN.
+Same-origin Vietnamese room history, post/reply, members and role-gated
+administration. The browser never sends credentials in a URL or stores
+account tokens in localStorage. WebSocket `/ws` requires a session cookie
+and exact `RELAY_WEB_ORIGIN`. Native clients use `/` without a browser
+Origin and log in via the first protocol login message. Invoke and chunked
+upload require owner/admin and the separate `X-Muse-Invoke` capability on
+the native/private plane. Panel registration requires `X-Muse-Panel`.
 
 ## 15. Security rules (non-negotiable)
 

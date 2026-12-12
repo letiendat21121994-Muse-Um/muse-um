@@ -5,8 +5,8 @@ Run from the repo root::
     python -m relay.main
 
 Configuration comes from the environment (see ``relay/config.py``):
-``RELAY_HOST`` (default ``127.0.0.1``), ``RELAY_PORT`` (default ``8000``),
-``RELAY_ALLOW_PUBLIC_BIND`` (must be ``1``/``true`` to bind ``0.0.0.0``).
+``RELAY_HOST`` (default ``127.0.0.1``) and ``RELAY_PORT`` (default ``8000``).
+Only loopback or Tailscale bind addresses are allowed.
 
 Accounts and bounded room history survive restart; pair codes, live
 sessions and Panel roots do not (PROTOCOL.md §3).
@@ -32,13 +32,14 @@ Chunked ``Transfer-Encoding`` is not supported (websockets rejects it).
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import hmac
 import http
+import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
+import ssl
 import sys
 import time
 import urllib.parse
@@ -51,9 +52,10 @@ from websockets.http11 import Request, Response
 from websockets.protocol import State
 
 try:  # `python -m relay.main` from the repo root
-    from relay import storage
+    from relay import auth, storage
     from relay.config import RelayConfig, load_config
 except ImportError:  # `python relay/main.py`
+    import auth
     import storage
     from config import RelayConfig, load_config
 
@@ -128,7 +130,7 @@ def _new_token() -> str:
 
 
 def _token_hash(token: str) -> str:
-    return hashlib.sha256(token.encode("utf-8", errors="surrogatepass")).hexdigest()
+    return auth.digest(token)
 
 
 def _token_id(digest: str) -> str:
@@ -156,6 +158,7 @@ class RelayState:
         for account in self.accounts.values():
             account["token_hashes"] = account["token_hashes"][-self.max_tokens:]
         self.audit = self.audit[-self.audit_limit:]
+        self.auth = auth.Auth()
         self.pair_codes: dict[str, dict] = {}     # code -> {account_id, expires_at, used}
         self.sessions: dict[str, dict] = {}       # session_id -> {"account_id"}
         self.panel_ws = None                      # at most one Panel connection
@@ -217,6 +220,35 @@ class RelayState:
                                "idempotency": index})
         return message
 
+    def redeem_pair(self, code, ip, *, issue_token):
+        now = time.monotonic()
+        if not self.auth.rate_limit("redeem-ip", ip, 30):
+            return 429, None, None
+        entry = self.pair_codes.get(code) if isinstance(code, str) else None
+        if not entry or entry["expires_at"] <= now:
+            return 401, None, None
+        account_id = entry["account_id"]
+        if not self.auth.rate_limit("redeem-account", account_id, 10):
+            return 429, None, None
+        account = self.accounts[account_id]
+        if account["revoked"] and not entry.get("recover"):
+            return 401, None, None
+        if issue_token:
+            credential = self.issue_pair_token(account_id)
+        else:
+            credential = self.auth.start_session(account_id)
+            if credential is None:
+                return 429, None, None
+            if account["revoked"]:
+                try:
+                    self.put_account(account_id, {**account, "revoked": False})
+                except storage.StateWriteError:
+                    state_cookie = credential.split(";", 1)[0].split("=", 1)[1]
+                    self.auth.sessions.pop(auth.digest(state_cookie), None)
+                    raise
+        del self.pair_codes[code]
+        return 200, account_id, credential
+
     @property
     def panel_online(self) -> bool:
         return self.panel_ws is not None and self.panel_root_id is not None
@@ -243,6 +275,50 @@ def _room(name: str, members: set[str]) -> dict:
 
 def _event(action: str, actor: str | None, **target: str) -> dict:
     return {"action": action, "actor_account_id": actor, **target}
+
+
+def _peer(connection):
+    return (connection.remote_address or ("unknown",))[0]
+
+
+def _cursor(room, account_id, since_seq, limit, *, before_seq=None):
+    if since_seq is not None:
+        messages = [m for m in room["messages"] if m["seq"] > since_seq][:limit]
+    else:
+        messages = [m for m in room["messages"] if before_seq is None or m["seq"] < before_seq][-limit:]
+    return {"messages": messages, "next_seq": messages[-1]["seq"] if messages else (since_seq or 0),
+            "last_seq": room["last_seq"], "ack_seq": room["acks"].get(account_id, 0),
+            "first_seq": room["messages"][0]["seq"] if room["messages"] else 1}
+
+
+def _ack(state, room_id, account_id, seq):
+    room = state.rooms[room_id]
+    if type(seq) is not int or not 0 <= seq <= room["last_seq"]:
+        raise ValueError("invalid ack sequence")
+    current = room["acks"].get(account_id, 0)
+    if seq > current:
+        state.put_room(room_id, {**room, "acks": room["acks"] | {account_id: seq}})
+    return max(current, seq)
+
+
+def _post(state, room_id, account_id, text, reply_to, key):
+    room = state.rooms[room_id]
+    if key is not None and (not isinstance(key, str) or not 1 <= len(key) <= 128):
+        raise ValueError("invalid idempotency key")
+    if key is not None:
+        prior = room["idempotency"].get(account_id, {}).get(key)
+        if prior is not None:
+            return prior, None
+    if not isinstance(text, str) or not text.strip() or len(text) > 8192:
+        raise ValueError("text must contain 1 to 8192 characters")
+    if reply_to is not None and not any(m["id"] == reply_to for m in room["messages"]):
+        raise ValueError("reply_to message not found in room history")
+    message = state.append_message(room_id, {
+        "id": _new_message_id(), "room_id": room_id, "author_account_id": account_id,
+        "author_name": state.accounts[account_id]["name"], "text": text,
+        "reply_to": reply_to, "ts": time.time(),
+    }, key)
+    return {"id": message["id"], "seq": message["seq"]}, message
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +349,9 @@ class RelayServerConnection(ServerConnection):
             return
         self._http_buf += data
         head_end = self._http_buf.find(b"\r\n\r\n")
+        if (head_end == -1 and len(self._http_buf) > 16384) or head_end > 16384:
+            self.transport.close()
+            return
         if head_end == -1:
             return  # headers not complete yet; wait for more bytes
         head = bytes(self._http_buf[:head_end])
@@ -292,6 +371,9 @@ class RelayServerConnection(ServerConnection):
                     content_length = 0
             elif lowered.startswith(b"transfer-encoding:"):
                 has_transfer_encoding = True
+        if content_length < 0 or (not is_upgrade and content_length > 65536):
+            self.transport.close()
+            return
         if is_upgrade or has_transfer_encoding or content_length == 0:
             # Nothing to recover: hand the bytes over unchanged.
             self._http_preamble_done = True
@@ -330,6 +412,9 @@ def _http_response(status: int, body: bytes, content_type: str) -> Response:
     headers = Headers([
         ("Content-Type", content_type),
         ("Content-Length", str(len(body))),
+        ("Cache-Control", "no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"),
     ])
     return Response(status, http.HTTPStatus(status).phrase, headers, body)
 
@@ -358,17 +443,31 @@ def _parse_json_body(connection, request: Request):
 
 async def process_request(state: RelayState, connection, request: Request):
     """``websockets.serve`` process_request hook: HTTP on the same port."""
-    upgrade = request.headers.get("Upgrade", "")
+    upgrade = auth.header(request, "Upgrade")
     if upgrade and upgrade.lower() == "websocket":
+        if len(state.connections) >= auth.MAX_CONNECTIONS:
+            return _json_response(503, {"error": "connection limit"})
+        origins = request.headers.get_all("Origin")
+        cookies = request.headers.get_all("Cookie")
+        if origins or cookies:
+            if request.path != "/ws" or not state.auth.valid_origin(request):
+                return _json_response(403, {"error": "invalid websocket origin"})
+            key = state.auth.cookie_session(request)
+            if not state.auth.session_account(key, state.accounts):
+                return _json_response(401, {"error": "login required"})
+        elif request.path != "/":
+            return _json_response(403, {"error": "browser socket requires a session"})
+        elif _preauth_full(state, connection, request):
+            return _json_response(503, {"error": "unauthenticated connection limit"})
         return None  # WebSocket handshake — let websockets handle it.
     try:
-        return _handle_http(state, connection, request)
+        return await _handle_http(state, connection, request)
     except storage.StateWriteError:
         log.exception("Could not persist Relay state")
         return _json_response(500, {"error": "could not save Relay state"})
 
 
-def _handle_http(state: RelayState, connection, request: Request) -> Response:
+async def _handle_http(state: RelayState, connection, request: Request) -> Response:
     split = urllib.parse.urlsplit(request.path)
     path = urllib.parse.unquote(split.path)
     if len(path) > 1:
@@ -381,8 +480,8 @@ def _handle_http(state: RelayState, connection, request: Request) -> Response:
         return _json_response(400, {"error": body_error})
 
     def param(name: str):
-        if name in body:
-            return body[name]
+        if method != "GET":
+            return body.get(name)
         values = query.get(name)
         return values[0] if values else None
 
@@ -415,45 +514,156 @@ def _handle_http(state: RelayState, connection, request: Request) -> Response:
             target.suffix.lower(), "application/octet-stream")
         return _http_response(200, target.read_bytes(), content_type)
 
+    session_key = state.auth.cookie_session(request)
+    actor = state.auth.session_account(session_key, state.accounts)
+    if not actor and not request.headers.get_all("Origin") and not request.headers.get_all("Cookie"):
+        authorization = auth.header(request, "Authorization") or ""
+        if authorization.startswith("Bearer "):
+            actor = state.auth.account(state.accounts, authorization[7:])
+    if method == "POST" and (request.headers.get_all("Origin")
+                              or request.headers.get_all("Cookie")
+                              or path == "/api/session"):
+        if not state.auth.valid_origin(request):
+            return _json_response(403, {"error": "invalid origin"})
+
+    if path == "/api/session" and method == "POST":
+        code, token = body.get("code"), body.get("token")
+        if (code is None) == (token is None):
+            return _json_response(400, {"error": "provide a pair code or token"})
+        if code is not None:
+            status, account_id, cookie = state.redeem_pair(code, _peer(connection), issue_token=False)
+        else:
+            if not state.auth.rate_limit("login-ip", _peer(connection), 60):
+                return _json_response(429, {"error": "too many attempts"})
+            account_id = state.auth.account(state.accounts, token)
+            cookie = state.auth.start_session(account_id, _token_hash(token)) if account_id else None
+            status = 200 if cookie else (429 if account_id else 401)
+        if status != 200:
+            return _json_response(status, {"error": "invalid credentials or rate limit"})
+        state.auth.sessions.pop(session_key, None)
+        response = _json_response(200, {"ok": True})
+        response.headers["Set-Cookie"] = cookie
+        return response
+    if path == "/api/logout" and method == "POST":
+        state.auth.sessions.pop(session_key, None)
+        response = _json_response(200, {"ok": True})
+        response.headers["Set-Cookie"] = state.auth.cookie()
+        return response
+    if path == "/api/status" and method == "GET":
+        return _json_response(200, {"panel_online": state.panel_online})
+    if not path.startswith("/api/"):
+        return _json_response(404, {"error": "not found"})
+    if actor is None:
+        return _json_response(401, {"error": "login required"})
+    role = state.accounts[actor]["role"]
+    room_action = re.fullmatch(r"/api/rooms/([^/]+)/(messages|ack|members)", path)
+    admin_path = (path in {"/api/accounts", "/api/pair", "/api/revoke", "/api/tokens"}
+                  or (path == "/api/rooms" and (method == "POST" or param("scope") == "all"))
+                  or (path.startswith("/api/rooms/") and path.endswith("/invite")))
+    if admin_path and role not in auth.ADMIN_ROLES:
+        return _json_response(403, {"error": "administrator required"})
+    if path == "/api/session" and method == "GET":
+        return _json_response(200, {"account_id": actor, "name": state.accounts[actor]["name"],
+                                    "role": role})
+    if room_action:
+        room_id, action = room_action.groups()
+        room = state.rooms.get(room_id)
+        if room is None or actor not in room["members"]:
+            return _json_response(404, {"error": "room not found"})
+        try:
+            if (action, method) == ("messages", "GET"):
+                since_value, before_value = param("since_seq"), param("before_seq")
+                since = int(since_value) if since_value is not None else None
+                before = int(before_value) if before_value is not None else None
+                limit = int(param("limit") or 50)
+                if (not 1 <= limit <= 100
+                        or (since is not None and not 0 <= since <= room["last_seq"])
+                        or (before is not None and not 1 <= before <= room["last_seq"] + 1)
+                        or (since is not None and before is not None)):
+                    raise ValueError("invalid cursor or limit")
+                page = _cursor(room, actor, since, limit, before_seq=before)
+                parents = {message["id"]: message for message in room["messages"]}
+                for message in page["messages"]:
+                    parent = parents.get(message.get("reply_to"))
+                    if parent:
+                        page.setdefault("reply_context", {})[parent["id"]] = {
+                            "author_name": parent["author_name"], "seq": parent["seq"],
+                            "text": parent["text"][:121],
+                        }
+                return _json_response(200, page)
+            if (action, method) == ("messages", "POST"):
+                if not isinstance(body.get("idempotency_key"), str):
+                    raise ValueError("idempotency_key is required")
+                result, message = _post(state, room_id, actor, body.get("text"),
+                                        body.get("reply_to"), body["idempotency_key"])
+                if message:
+                    await _broadcast(state, room_id, message)
+                return _json_response(200, result)
+            if (action, method) == ("ack", "POST"):
+                return _json_response(200, {"ack_seq": _ack(state, room_id, actor, body.get("seq"))})
+            if (action, method) == ("members", "GET"):
+                return _json_response(200, _members_list(state, room))
+        except ValueError as exc:
+            return _json_response(400, {"error": str(exc)})
+        return _json_response(405, {"error": "method not allowed"})
+
     # -- GET /api/accounts (never tokens) ----------------------------------
     if path == "/api/accounts" and method == "GET":
         return _json_response(200, [
-            {"account_id": account_id, "name": account["name"]}
+            {"account_id": account_id, "name": account["name"], "role": account["role"],
+             "revoked": account["revoked"]}
             for account_id, account in state.accounts.items()
         ])
 
     # -- POST /api/accounts (token shown ONCE) ------------------------------
     if path == "/api/accounts" and method == "POST":
         name = param("name")
-        if not isinstance(name, str) or not name.strip():
+        if not isinstance(name, str) or not name.strip() or len(name) > 100:
             return _json_response(400, {"error": "name is required"})
+        target_role = body.get("role", "member")
+        if target_role != "member" and not (role == "owner" and target_role == "admin"):
+            return _json_response(403, {"error": "cannot create that role"})
         account_id = _new_account_id()
         token = _new_token()
-        state.put_account(account_id, _account(name.strip(), token),
-                          event=_event("create_account", None, account_id=account_id))
+        state.put_account(account_id, _account(name.strip(), token, target_role),
+                          event=_event("create_account", actor, account_id=account_id))
         log.info("account created %s name=%r", _short(account_id), name.strip())
         return _json_response(200, {
-            "account_id": account_id, "name": name.strip(), "token": token})
+            "account_id": account_id, "name": name.strip(), "token": token, "role": target_role})
 
     # -- POST /api/pair ------------------------------------------------------
     if path == "/api/pair" and method == "POST":
         account_id = param("account_id")
         if not isinstance(account_id, str) or account_id not in state.accounts:
             return _json_response(404, {"error": "account not found"})
+        target = state.accounts[account_id]
+        if target["role"] != "member" and actor != account_id and not (
+                role == "owner" and target["role"] == "admin"):
+            return _json_response(403, {"error": "cannot pair that account"})
+        if (not state.auth.rate_limit("issue-ip", _peer(connection), 30)
+                or not state.auth.rate_limit("issue-account", account_id, 5)):
+            return _json_response(429, {"error": "too many pair codes"})
+        now = time.monotonic()
+        state.pair_codes = {k: v for k, v in state.pair_codes.items() if v["expires_at"] > now}
+        if len(state.pair_codes) >= 1024:
+            return _json_response(429, {"error": "too many pair codes"})
         code = _new_pair_code()
         while code in state.pair_codes:  # vanishingly unlikely; stay unique
             code = _new_pair_code()
-        state.commit(event=_event("create_pair_code", None, account_id=account_id))
+        state.commit(event=_event("create_pair_code", actor, account_id=account_id))
         state.pair_codes[code] = {
             "account_id": account_id,
-            "expires_at": time.time() + PAIR_TTL_SECONDS,
-            "used": False,
+            "expires_at": now + PAIR_TTL_SECONDS,
+            "recover": target["revoked"],
         }
         log.info("pair code created for %s", _short(account_id))
         return _json_response(200, {"code": code, "expires_in": PAIR_TTL_SECONDS})
 
     # -- GET /api/rooms ------------------------------------------------------
     if path == "/api/rooms" and method == "GET":
+        if param("scope") == "all":
+            return _json_response(200, [{"room_id": room_id, "name": room["name"]}
+                                        for room_id, room in state.rooms.items()])
         return _json_response(200, [
             {
                 "room_id": room_id,
@@ -464,6 +674,7 @@ def _handle_http(state: RelayState, connection, request: Request) -> Response:
                 "message_count": len(room["messages"]),
             }
             for room_id, room in state.rooms.items()
+            if actor in room["members"]
         ])
 
     # -- POST /api/rooms ------------------------------------------------------
@@ -481,8 +692,8 @@ def _handle_http(state: RelayState, connection, request: Request) -> Response:
             if member_id not in state.accounts:
                 return _json_response(404, {"error": f"account not found: {_short(member_id)}"})
         room_id = _new_room_id()
-        state.put_room(room_id, _room((name or "").strip() or "Room", set(member_ids)),
-                       event=_event("create_room", None, room_id=room_id))
+        state.put_room(room_id, _room((name or "").strip() or "Room", set(member_ids) | {actor}),
+                       event=_event("create_room", actor, room_id=room_id))
         log.info("room created %s", _short(room_id))
         return _json_response(200, {"room_id": room_id})
 
@@ -496,17 +707,35 @@ def _handle_http(state: RelayState, connection, request: Request) -> Response:
         if not isinstance(account_id, str) or account_id not in state.accounts:
             return _json_response(404, {"error": "account not found"})
         state.add_member(room_id, account_id,
-                         event=_event("invite", None, room_id=room_id, account_id=account_id))
+                         event=_event("invite", actor, room_id=room_id, account_id=account_id))
         return _json_response(200, {"ok": True})
-
-    # -- GET /api/status (never root_id or any token) -------------------------
-    if path == "/api/status" and method == "GET":
-        return _json_response(200, {
-            "panel_online": state.panel_online,
-            "root_active": state.panel_root_id is not None,
-            "accounts": len(state.accounts),
-            "rooms": len(state.rooms),
-        })
+    if path == "/api/revoke" and method == "POST":
+        target = body.get("account_id")
+        account = state.accounts.get(target) if isinstance(target, str) else None
+        if account is None:
+            return _json_response(404, {"error": "account not found"})
+        if account["role"] == "owner" or (account["role"] == "admin" and role != "owner"):
+            return _json_response(403, {"error": "cannot revoke that account"})
+        token_id = body.get("token_id")
+        if token_id is not None:
+            hashes = [value for value in account["token_hashes"] if _token_id(value) != token_id]
+            if len(hashes) == len(account["token_hashes"]):
+                return _json_response(404, {"error": "token not found"})
+            state.put_account(target, {**account, "token_hashes": hashes},
+                              event=_event("revoke_token", actor, account_id=target))
+            return _json_response(200, {"ok": True})
+        state.put_account(target, {**account, "revoked": True, "token_hashes": []},
+                          event=_event("revoke_account", actor, account_id=target))
+        _invalidate_account(state, target)
+        return _json_response(200, {"ok": True})
+    if path == "/api/tokens" and method == "GET":
+        target = param("account_id")
+        account = state.accounts.get(target)
+        if account is None:
+            return _json_response(404, {"error": "account not found"})
+        if target != actor and account["role"] != "member" and role != "owner":
+            return _json_response(403, {"error": "cannot list tokens for that account"})
+        return _json_response(200, {"token_ids": [_token_id(value) for value in account["token_hashes"]]})
 
     # -- Unknown route / wrong method -----------------------------------------
     known_paths = {"/", "/health", "/api/accounts", "/api/pair",
@@ -541,10 +770,8 @@ async def _send_result(ws, req_id, result_type: str, **fields) -> None:
 async def _broadcast(state: RelayState, room_id: str, message: dict) -> None:
     """Push room_message to every session joined to the room."""
     text = json.dumps({"type": "room_message", "room_id": room_id, "message": message})
-    targets = [
-        ws for ws in list(state.connections)
-        if room_id in state.conn_meta[ws]["joined"] and _require_session(state, state.conn_meta[ws])
-    ]
+    targets = [ws for ws, meta in state.conn_meta.items()
+               if room_id in meta["joined"] and _authenticated(state, meta)]
     if targets:
         await asyncio.gather(*[_send(ws, text) for ws in targets],
                              return_exceptions=True)
@@ -574,15 +801,37 @@ async def _invoke_timeout(state: RelayState, invoke_id: str) -> None:
                           "BAD_MESSAGE", "invoke timed out")
 
 
-def _require_session(state, meta: dict):
-    account = state.accounts.get(meta["account_id"])
-    return bool(account and not account["revoked"] and any(
-        _token_id(digest) == meta.get("token_id") for digest in account["token_hashes"]))
+def _authenticated(state, meta):
+    account_id = meta["account_id"]
+    if not account_id or state.accounts[account_id]["revoked"]:
+        return False
+    if meta["web"]:
+        return state.auth.session_account(meta["cookie"], state.accounts) == account_id
+    return any(_token_id(digest) == meta.get("token_id")
+               for digest in state.accounts[account_id]["token_hashes"])
+
+
+def _connection_count(state, account_id):
+    return sum(meta["account_id"] == account_id for meta in state.conn_meta.values())
+
+
+def _invalidate_account(state, account_id):
+    state.auth.sessions = {k: v for k, v in state.auth.sessions.items() if v[0] != account_id}
+    state.pair_codes = {k: v for k, v in state.pair_codes.items() if v["account_id"] != account_id}
 
 
 async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
     msg_type = data["type"]
     req_id = data.get("id")
+    if meta["web"] and msg_type in {"pair", "login", "hello", "invoke_result", "close"}:
+        await _send_error(ws, req_id, "FORBIDDEN", "not available on the web socket")
+        return
+    if msg_type == "chunked_upload_ack":
+        if meta["is_panel"] and isinstance(data.get("upload_id"), str):
+            entry = state.pending_invokes.get(data["upload_id"])
+            if entry and entry.get("progress_acks") and req_id == entry["request_id"]:
+                await _send_result(entry["ws"], req_id, "chunked_upload_ack")
+        return
 
     # -- Task API: never available; groups lock work via room messages (§4) --
     if msg_type.startswith("task_"):
@@ -591,21 +840,14 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
 
     # -- pair: one-time code, 5 min expiry; token returned ONLY here (§4) --
     if msg_type == "pair":
-        code = data.get("code")
-        entry = state.pair_codes.get(code) if isinstance(code, str) else None
-        if entry is None or entry["used"] or entry["expires_at"] < time.time():
-            await _send_error(ws, req_id, "BAD_MESSAGE", "invalid or expired pair code")
+        status, account_id, token = state.redeem_pair(data.get("code"), _peer(ws), issue_token=True)
+        if status != 200:
+            await _send_error(ws, req_id, "RATE_LIMITED" if status == 429 else "BAD_MESSAGE",
+                              "invalid or expired pair code, or too many attempts")
             return
-        account_id = entry["account_id"]
-        account = state.accounts.get(account_id)
-        if account is None:
-            await _send_error(ws, req_id, "BAD_MESSAGE", "account not found")
-            return
-        token = state.issue_pair_token(account_id)
-        entry["used"] = True
         await _send_result(ws, req_id, "pair_result",
                            account_id=account_id,
-                           account_name=account["name"],
+                           account_name=state.accounts[account_id]["name"],
                            token=token)
         return
 
@@ -615,24 +857,22 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
             await _send_error(ws, req_id, "APP_OFFLINE",
                               "No Panel/app connection is online")
             return
-        token = data.get("token")
-        account_id = None
-        account = None
-        if isinstance(token, str):
-            digest = _token_hash(token)
-            for aid, acc in state.accounts.items():
-                if not acc["revoked"] and any(
-                        hmac.compare_digest(saved, digest) for saved in acc["token_hashes"]):
-                    account_id, account = aid, acc
-                    break
-        if account is None:
+        if not state.auth.rate_limit("login-ip", _peer(ws), 120):
+            await _send_error(ws, req_id, "RATE_LIMITED", "too many attempts")
+            return
+        account_id = state.auth.account(state.accounts, data.get("token"))
+        if account_id is None:
             await _send_error(ws, req_id, "AUTH_REQUIRED", "unknown token")
             return
+        if account_id != meta["account_id"] and _connection_count(state, account_id) >= auth.MAX_ACCOUNT_CONNECTIONS:
+            await _send_error(ws, req_id, "RATE_LIMITED", "account connection limit")
+            return
+        account = state.accounts[account_id]
         session_id = _new_session_id()
         state.sessions[session_id] = {"account_id": account_id}
         meta["session_id"] = session_id
         meta["account_id"] = account_id
-        meta["token_id"] = _token_id(digest)
+        meta["token_id"] = _token_id(_token_hash(data["token"]))
         meta["joined"] = set()
         log.info("login %s", _short(account_id))
         await _send_result(ws, req_id, "login_result",
@@ -644,6 +884,9 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
 
     # -- hello (Panel → Relay, §5): mint a fresh root_id --------------------
     if msg_type == "hello":
+        if not state.auth.capability(ws.request, "X-Muse-Panel", state.auth.panel_key):
+            await _send_error(ws, req_id, "FORBIDDEN", "Panel capability required")
+            return
         if state.panel_ws is not None and state.panel_ws is not ws:
             old_ws = state.panel_ws
             old_meta = state.conn_meta.get(old_ws)
@@ -705,7 +948,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
 
     # -- close (§4): destroys the session and revokes the account tokens -----
     if msg_type == "close":
-        if not _require_session(state, meta):
+        if not _authenticated(state, meta):
             await _send_error(ws, req_id, "AUTH_REQUIRED", "login required")
             return
         session_id = meta["session_id"]
@@ -715,6 +958,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
                           event=_event("revoke_account", account_id, account_id=account_id),
                           reply_socket=ws)
         meta.pop("token_id", None)
+        _invalidate_account(state, account_id)
         if session_id is not None:
             state.sessions.pop(session_id, None)
         meta["session_id"] = None
@@ -725,10 +969,19 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         return
 
     # -- Everything below needs a logged-in session --------------------------
-    if not _require_session(state, meta):
+    if not _authenticated(state, meta):
         await _send_error(ws, req_id, "AUTH_REQUIRED", "login required")
         return
     account_id = meta["account_id"]
+    role = state.accounts[account_id]["role"]
+    if msg_type in {"room_create", "room_invite"} and role not in auth.ADMIN_ROLES:
+        await _send_error(ws, req_id, "FORBIDDEN", "administrator required")
+        return
+    if msg_type == "invoke" or msg_type.startswith("chunked_upload_"):
+        if (meta["web"] or role not in auth.ADMIN_ROLES
+                or not state.auth.capability(ws.request, "X-Muse-Invoke", state.auth.invoke_key)):
+            await _send_error(ws, req_id, "FORBIDDEN", "private invoke capability required")
+            return
 
     # -- room_create ----------------------------------------------------------
     if msg_type == "room_create":
@@ -768,86 +1021,61 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         if room is None:
             await _send_error(ws, req_id, "NOT_FOUND", "room not found")
             return
-        room = state.add_member(data["room_id"], account_id)
+        if account_id not in room["members"]:
+            await _send_error(ws, req_id, "FORBIDDEN", "room membership required")
+            return
         meta["joined"].add(data["room_id"])
         await _send_result(ws, req_id, "room_join_result",
                            room_id=data["room_id"],
                            members=_members_list(state, room))
         return
 
-    # -- room_post --------------------------------------------------------------
-    if msg_type == "room_post":
+    if msg_type in {"room_post", "room_reply", "room_ack", "room_list", "room_members"}:
         room_id = data.get("room_id")
         room = state.rooms.get(room_id) if isinstance(room_id, str) else None
-        if room is None:
+        if room is None or account_id not in room["members"]:
             await _send_error(ws, req_id, "NOT_FOUND", "room not found")
             return
+    if msg_type in {"room_post", "room_reply"}:
         if room_id not in meta["joined"]:
             await _send_error(ws, req_id, "BAD_MESSAGE",
                               "session has not joined this room")
             return
-        text = data.get("text")
-        if not isinstance(text, str) or not text:
-            await _send_error(ws, req_id, "BAD_MESSAGE", "text is required")
+        reply_to = data.get("reply_to") if msg_type == "room_reply" else None
+        if msg_type == "room_reply" and not isinstance(reply_to, str):
+            await _send_error(ws, req_id, "BAD_MESSAGE", "reply_to is required")
             return
-        account = state.accounts[account_id]
-        message = {
-            "id": _new_message_id(),
-            "room_id": room_id,
-            "author_account_id": account_id,
-            "author_name": account["name"],
-            "text": text,
-            "reply_to": None,
-            "ts": time.time(),
-        }
-        message = state.append_message(room_id, message)
-        await _send_result(ws, req_id, "room_post_result", message_id=message["id"])
-        await _broadcast(state, room_id, message)
+        try:
+            result, message = _post(state, room_id, account_id, data.get("text"), reply_to,
+                                    data.get("idempotency_key"))
+        except ValueError as exc:
+            await _send_error(ws, req_id, "BAD_MESSAGE", str(exc))
+            return
+        await _send_result(ws, req_id, msg_type + "_result", message_id=result["id"], seq=result["seq"])
+        if message:
+            await _broadcast(state, room_id, message)
         return
-
-    # -- room_reply: reply_to MUST exist in the room history (§4) --------------
-    if msg_type == "room_reply":
-        room_id = data.get("room_id")
-        room = state.rooms.get(room_id) if isinstance(room_id, str) else None
-        if room is None:
-            await _send_error(ws, req_id, "NOT_FOUND", "room not found")
+    if msg_type == "room_ack":
+        try:
+            seq = _ack(state, room_id, account_id, data.get("seq"))
+        except ValueError as exc:
+            await _send_error(ws, req_id, "BAD_MESSAGE", str(exc))
             return
-        if room_id not in meta["joined"]:
-            await _send_error(ws, req_id, "BAD_MESSAGE",
-                              "session has not joined this room")
-            return
-        reply_to = data.get("reply_to")
-        if not any(m["id"] == reply_to for m in room["messages"]):
-            await _send_error(ws, req_id, "BAD_MESSAGE",
-                              "reply_to message not found in room history")
-            return
-        text = data.get("text")
-        if not isinstance(text, str) or not text:
-            await _send_error(ws, req_id, "BAD_MESSAGE", "text is required")
-            return
-        account = state.accounts[account_id]
-        message = {
-            "id": _new_message_id(),
-            "room_id": room_id,
-            "author_account_id": account_id,
-            "author_name": account["name"],
-            "text": text,
-            "reply_to": reply_to,
-            "ts": time.time(),
-        }
-        message = state.append_message(room_id, message)
-        await _send_result(ws, req_id, "room_reply_result", message_id=message["id"])
-        await _broadcast(state, room_id, message)
+        await _send_result(ws, req_id, "room_ack_result", ack_seq=seq)
         return
 
     # -- room_list: OLDEST `limit` messages, NOT the newest (§4) ----------------
     if msg_type == "room_list":
-        room_id = data.get("room_id")
-        room = state.rooms.get(room_id) if isinstance(room_id, str) else None
-        if room is None:
-            await _send_error(ws, req_id, "NOT_FOUND", "room not found")
-            return
         limit = data.get("limit")
+        if "since_seq" in data:
+            since = data["since_seq"]
+            limit = 50 if limit is None else limit
+            if (type(since) is not int or not 0 <= since <= room["last_seq"]
+                    or type(limit) is not int or not 1 <= limit <= 100):
+                await _send_error(ws, req_id, "BAD_MESSAGE", "invalid cursor or limit")
+                return
+            await _send_result(ws, req_id, "room_list_result", **_cursor(room, account_id, since, limit))
+            return
         if limit is None:
             messages = list(room["messages"])
         else:
@@ -865,11 +1093,6 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
 
     # -- room_members ------------------------------------------------------------
     if msg_type == "room_members":
-        room_id = data.get("room_id")
-        room = state.rooms.get(room_id) if isinstance(room_id, str) else None
-        if room is None:
-            await _send_error(ws, req_id, "NOT_FOUND", "room not found")
-            return
         await _send_result(ws, req_id, "room_members_result",
                            members=_members_list(state, room))
         return
@@ -921,20 +1144,36 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         asyncio.create_task(_invoke_timeout(state, invoke_id))
         return  # outcome arrives later as invoke_result
 
-    # -- chunked file transfer (§7): forward to the Panel unchanged ---------------
+    # -- chunked file transfer (§7) ----------------------------------------------
     if msg_type in ("chunked_upload_start", "chunked_upload_chunk",
                    "chunked_upload_end"):
         if not state.panel_online:
             await _send_error(ws, req_id, "APP_OFFLINE",
                               "No Panel/app connection is online")
             return
+        upload_id = data.get("upload_id")
+        if not isinstance(upload_id, str):
+            await _send_error(ws, req_id, "BAD_MESSAGE", "upload_id is required")
+            return
+        entry = state.pending_invokes.get(upload_id)
         if msg_type == "chunked_upload_start":
-            upload_id = data.get("upload_id")
-            if isinstance(upload_id, str):
-                state.pending_invokes[upload_id] = {"ws": ws, "request_id": req_id}
+            if entry is not None:
+                await _send_error(ws, req_id, "BAD_MESSAGE", "upload_id already in use")
+                return
+        elif not entry or not entry.get("upload") or entry["ws"] is not ws:
+            await _send_error(ws, req_id, "BAD_MESSAGE", "unknown upload_id")
+            return
+        if entry is None:
+            state.pending_invokes[upload_id] = {
+                "ws": ws, "request_id": req_id, "upload": True,
+                "progress_acks": data.get("progress_acks") is True,
+            }
+        elif entry["progress_acks"]:
+            entry["request_id"] = req_id
         try:
             await state.panel_ws.send(json.dumps(data))
         except ConnectionClosed:
+            state.pending_invokes.pop(upload_id, None)
             await _send_error(ws, req_id, "APP_OFFLINE",
                               "No Panel/app connection is online")
         return
@@ -942,13 +1181,51 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
     await _send_error(ws, req_id, "BAD_MESSAGE", f"unknown message type: {msg_type}")
 
 
+def _preauth_full(state, connection, request):
+    if state.auth.capability(request, "X-Muse-Panel", state.auth.panel_key):
+        return False
+    pending = [ws for ws, meta in state.conn_meta.items()
+               if meta["account_id"] is None and not meta["is_panel"]
+               and not state.auth.capability(ws.request, "X-Muse-Panel", state.auth.panel_key)]
+    return (len(pending) >= auth.MAX_UNAUTHENTICATED_CONNECTIONS
+            or sum(_peer(ws) == _peer(connection) for ws in pending) >= auth.MAX_UNAUTHENTICATED_PER_IP)
+
+
 async def _ws_handler(ws, state: RelayState) -> None:
-    meta = {"session_id": None, "account_id": None,
-            "joined": set(), "is_panel": False}
+    if len(state.connections) >= auth.MAX_CONNECTIONS:
+        await ws.close(1013, "connection limit")
+        return
+    web = ws.request.path == "/ws"
+    cookie = state.auth.cookie_session(ws.request) if web else None
+    account_id = state.auth.session_account(cookie, state.accounts) if web else None
+    if web and (not account_id or _connection_count(state, account_id) >= auth.MAX_ACCOUNT_CONNECTIONS):
+        await ws.close(1008, "authentication or connection limit")
+        return
+    if not web and _preauth_full(state, ws, ws.request):
+        await ws.close(1013, "unauthenticated connection limit")
+        return
+    meta = {"session_id": None, "account_id": account_id, "web": web,
+            "cookie": cookie, "joined": set(), "is_panel": False}
     state.connections.add(ws)
     state.conn_meta[ws] = meta
+    loop = asyncio.get_running_loop()
+    auth_deadline = loop.time() + auth.AUTH_TIMEOUT
     try:
-        async for raw in ws:
+        while True:
+            preauth = not meta["is_panel"] and meta["account_id"] is None
+            deadline = (auth_deadline if preauth else
+                        None if meta["is_panel"] else loop.time() + auth.IDLE_TIMEOUT)
+            try:
+                if deadline is not None and loop.time() >= deadline:
+                    raise TimeoutError
+                async with asyncio.timeout_at(deadline):
+                    raw = await ws.recv()
+            except TimeoutError:
+                await ws.close(1008, "authentication timeout" if preauth else "idle timeout")
+                return
+            if web and not _authenticated(state, meta):
+                await ws.close(1008, "session expired")
+                return
             if isinstance(raw, bytes):
                 await _send_error(ws, None, "BAD_MESSAGE",
                                   "binary frames are not supported")
@@ -972,6 +1249,10 @@ async def _ws_handler(ws, state: RelayState) -> None:
     except ConnectionClosed:
         pass
     finally:
+        for upload_id, entry in list(state.pending_invokes.items()):
+            if entry.get("upload") and entry["ws"] is ws:
+                state.pending_invokes.pop(upload_id, None)
+        state.sessions.pop(meta["session_id"], None)
         state.connections.discard(ws)
         state.conn_meta.pop(ws, None)
         if meta["is_panel"] and state.panel_ws is ws:
@@ -984,16 +1265,21 @@ async def _ws_handler(ws, state: RelayState) -> None:
 # ---------------------------------------------------------------------------
 
 async def main() -> None:
-    # Check layer 1 — relay/config.py refuses a public bind without the flag.
     config = load_config()
-    # Check layer 2 — independent re-check here in main.py (PROTOCOL.md §0):
-    # refuse to start on 0.0.0.0 unless RELAY_ALLOW_PUBLIC_BIND is set.
-    if os.environ.get("RELAY_HOST", "127.0.0.1").strip() == "0.0.0.0" and \
-            os.environ.get("RELAY_ALLOW_PUBLIC_BIND", "").strip().lower() not in ("1", "true"):
-        raise RuntimeError(
-            "Refusing to bind RELAY_HOST=0.0.0.0 without "
-            "RELAY_ALLOW_PUBLIC_BIND=1 (checked in relay/main.py).")
+    address = ipaddress.ip_address(config.host)
+    if not (address.is_loopback or address in ipaddress.ip_network("100.64.0.0/10")
+            or address in ipaddress.ip_network("fd7a:115c:a1e0::/48")):
+        raise ValueError("Relay must bind loopback or a Tailscale IP")
     state = RelayState(config)
+    tls = None
+    cert, key = os.environ.get("RELAY_TLS_CERT"), os.environ.get("RELAY_TLS_KEY")
+    if cert or key or state.auth.origin.startswith("https://"):
+        if not cert or not key:
+            raise ValueError("HTTPS requires RELAY_TLS_CERT and RELAY_TLS_KEY")
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        if state.auth.origin.startswith("http://"):
+            raise ValueError("TLS requires an HTTPS web origin")
 
     async def handler(ws):
         await _ws_handler(ws, state)
@@ -1006,8 +1292,11 @@ async def main() -> None:
         config.host,
         config.port,
         max_size=MAX_WS_SIZE,
+        ping_interval=20,
+        ping_timeout=20,
         process_request=_process_request,
         create_connection=RelayServerConnection,
+        ssl=tls,
     )
     log.info("Relay listening on %s:%d (panel_online=%s)",
              config.host, config.port, state.panel_online)

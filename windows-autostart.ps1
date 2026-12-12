@@ -47,9 +47,13 @@ $env:RELAY_HOST = $Address.ToString()
 $env:RELAY_PORT = [string]$Port
 $env:RELAY_ALLOW_PUBLIC_BIND = '0'
 $env:MUSE_UM_RELAY_URL = 'http://{0}:{1}' -f $env:RELAY_HOST, $Port
+if ($Config.MUSE_UM_RELAY_URL) { $env:MUSE_UM_RELAY_URL = $Config.MUSE_UM_RELAY_URL }
 $env:NO_PROXY = "$env:NO_PROXY,$env:RELAY_HOST".TrimStart(',')
 if ($Config.RELAY_STATE_FILE) { $env:RELAY_STATE_FILE = $Config.RELAY_STATE_FILE }
 if ($Config.RELAY_HISTORY_LIMIT) { $env:RELAY_HISTORY_LIMIT = $Config.RELAY_HISTORY_LIMIT }
+foreach ($Name in 'RELAY_WEB_ORIGIN', 'RELAY_WEB_ALLOW_HTTP', 'RELAY_PANEL_KEY', 'RELAY_INVOKE_KEY', 'RELAY_TLS_CERT', 'RELAY_TLS_KEY') {
+    if ($Config.$Name) { [Environment]::SetEnvironmentVariable($Name, [string]$Config.$Name, 'Process') }
+}
 if ($Config.MUSE_UM_ROOT_DIR) { $env:MUSE_UM_ROOT_DIR = $Config.MUSE_UM_ROOT_DIR }
 
 $Module = if ($Mode -eq 'Relay') { 'relay.main' } else { 'app.panel' }

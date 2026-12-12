@@ -27,8 +27,7 @@ never depend on the code staying secret.
 ## Rule 2 — Relay is reachable only via Tailscale, per-IP only
 
 - Relay binds the host's Tailscale IP (or `127.0.0.1` for a local
-  demo). Bind `0.0.0.0` only with `RELAY_ALLOW_PUBLIC_BIND=1`, and
-  only when you understand the risk.
+  demo). Wildcard and public bind addresses are rejected.
 - Firewall: allow TCP port **8000** only for the specific Tailscale
   IP of each approved Muse machine. Never open the whole Tailscale
   range (`100.64.0.0/10`) and never allow an unknown machine.
@@ -40,10 +39,12 @@ never depend on the code staying secret.
 
 - No router port-forwarding for 8000, no public IP / public DNS
   pointing at Relay, no `ngrok` / tunnel that makes Relay public.
-- Relay is private by design: Tailscale only. Anyone who can reach
-  port 8000 can create an account, get a token, and use `invoke`
-  to read/write the shared folder and run commands on the host —
-  the public code shows exactly how.
+- Do not enable Tailscale Funnel. Relay authentication and roles are
+  additional controls, not a substitute for tailnet and firewall rules.
+- Browser sessions use HTTPS, HttpOnly/SameSite cookies, and an exact
+  Origin check. Only owner/admin with a separate private capability can
+  invoke; web sessions and members cannot. Setup and local recovery are
+  documented in [QUICKSTART.md](QUICKSTART.md).
 - Known open item (Devin Review, PR #3): on Windows, while the
   daemon is offline another local user could squat the named pipe
   and receive room text. Fix with a pipe DACL + server-identity
