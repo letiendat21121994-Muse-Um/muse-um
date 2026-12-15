@@ -1571,6 +1571,7 @@ print(json.dumps(checks))
         step("daemon restart does not enqueue previously delivered assignments again",
              restarted.returncode == 0 and queue_ids() == prior + missed_ids)
 
+        pre_burst_state = relay_state_path.read_bytes()
         async def post_burst():
             import websockets
 
@@ -1580,13 +1581,30 @@ print(json.dumps(checks))
                 for i in range(16):
                     await ws.send(json.dumps({"type": "room_post", "id": f"burst-{i}",
                                               "room_id": room_id, "text": f"live assignment {i}"}))
-                return [(await ws.recv()) for _ in range(32)]
+                return [await asyncio.wait_for(ws.recv(), 5) for _ in range(32)]
 
         frames = [json.loads(frame) for frame in asyncio.run(post_burst())]
         burst = [frame["message_id"] for frame in frames if frame["type"] == "room_post_result"]
         step("daemon queues an entire live burst larger than the Relay history cap",
              len(burst) == 16 and wait_queue_contains(state_b, burst[-1])
              and queue_ids() == prior + missed_ids + burst)
+
+        # Restore a valid snapshot with the same room but lower seq.
+        relay.kill()
+        relay.wait(timeout=5)
+        relay_state_path.write_bytes(pre_burst_state)
+        relay = start_proc(relay_argv, relay_env, log_dir / "relay.log")
+        ready = wait_for(lambda: http_json("GET", "/api/status", timeout=2)[1]
+                         .get("panel_online") is True, 30)
+        recovered = bool(ready and wait_for(lambda: daemon_room_joined(state_b), 30))
+        status, new_message = http_json(
+            "POST", messages_path, {"text": "assignment after restore",
+                                    "idempotency_key": "after-restore"},
+            authenticated=False, headers=room_headers,
+        )
+        step("daemon recovers after Relay restores an older seq and delivers the new message once",
+             recovered and status == 200 and wait_queue_contains(state_b, new_message["id"])
+             and queue_ids() == prior + missed_ids + burst + [new_message["id"]])
 
         check_hook_cadence(tmp)
         return summary()

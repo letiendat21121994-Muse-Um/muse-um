@@ -160,9 +160,25 @@ class Daemon:
             since = cursors.get(room_id, 0)
             target = None
             while target is None or since < target:
-                page = await self.client.room_list(
-                    room_id, limit=ROOM_SYNC_PAGE_SIZE, since_seq=since
-                )
+                try:
+                    page = await self.client.room_list(
+                        room_id, limit=ROOM_SYNC_PAGE_SIZE, since_seq=since
+                    )
+                except RelayError as exc:
+                    if exc.code != "BAD_MESSAGE" or target is not None or since == 0:
+                        raise
+                    page = await self.client.room_list(
+                        room_id, limit=ROOM_SYNC_PAGE_SIZE, since_seq=0
+                    )
+                    if page["last_seq"] >= since:
+                        raise
+                    print("[daemon] Relay room sequence moved backward; replaying retained history",
+                          flush=True)
+                    save_room_cursors(
+                        {**self._room_cursors, self.account_id: {**cursors, room_id: 0}},
+                        self.state_dir,
+                    )
+                    cursors[room_id] = since = 0
                 if target is None:
                     target = page["last_seq"]
                 next_seq = page["next_seq"]
