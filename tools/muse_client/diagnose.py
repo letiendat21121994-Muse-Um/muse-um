@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import errno
 import ipaddress
 import json
@@ -223,8 +224,16 @@ def check_dns(report: Report, target: Target, timeout: float) -> bool:
     if target.proxy:
         report.add("dns", SKIP, "the proxy resolves the Relay host")
         return True
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(socket.getaddrinfo, target.host, target.port, type=socket.SOCK_STREAM)
+    pool.shutdown(wait=False)
     try:
-        infos = socket.getaddrinfo(target.host, target.port, type=socket.SOCK_STREAM)
+        infos = future.result(timeout=timeout)
+    except concurrent.futures.TimeoutError:
+        report.add("dns", FAIL, f"resolving the Relay host took more than {timeout:g}s",
+                   "the resolver (DNS shim / MagicDNS) does not answer",
+                   "use the Relay's Tailscale IP in MUSE_UM_RELAY_URL, or restore the DNS shim")
+        return False
     except socket.gaierror as exc:
         report.add("dns", FAIL, f"cannot resolve the Relay host: {exc}",
                    "the name does not resolve for Python (DNS shim / hosts entry missing)",
@@ -517,7 +526,13 @@ async def _session_hops(report: Report, target: Target, state_dir: Path, timeout
             report.add("session", SKIP, "login needs the Panel online (see 'panel')")
             return
         try:
-            result = await client.login(token, via_account_login=True)
+            async with asyncio.timeout(timeout):
+                result = await client.login(token, via_account_login=True)
+        except TimeoutError:
+            report.add("session", FAIL, f"no login reply within {timeout:g}s",
+                       "the Relay accepted the WebSocket but does not answer login (overloaded "
+                       "or hung)", "check the Relay log on the host; restart the Relay task")
+            return
         except RelayError as exc:
             if exc.code == "AUTH_REQUIRED":
                 report.add("session", FAIL, "Relay rejected the saved token (AUTH_REQUIRED)",
@@ -538,7 +553,13 @@ async def _session_hops(report: Report, target: Target, state_dir: Path, timeout
                        "the client never joined a room", "run 'room join --room-id <id>'")
             return
         try:
-            joined = await client.room_join(room_id)
+            async with asyncio.timeout(timeout):
+                joined = await client.room_join(room_id)
+        except TimeoutError:
+            report.add("room", FAIL, f"no room_join reply within {timeout:g}s",
+                       "the Relay does not answer room_join (overloaded or hung)",
+                       "check the Relay log on the host; restart the Relay task")
+            return
         except RelayError as exc:
             if exc.code == "NOT_FOUND":
                 cause = "the saved room no longer exists on this Relay (state lost or other state file)"
