@@ -107,6 +107,14 @@ def read_object(path: Path) -> dict:
     return value
 
 
+def read_host_config(path: Path) -> dict:
+    config = read_object(path)
+    normalized = {name.upper(): value for name, value in config.items()}
+    if len(normalized) != len(config):
+        raise ValueError
+    return normalized
+
+
 @contextmanager
 def open_backup_input(source: Path, *, live_state: bool):
     capture = live_state and os.name == "nt"
@@ -165,9 +173,9 @@ def verify_snapshot(snapshot: Path, root: Path) -> None:
         except (ValueError, OSError):
             raise BackupError("The restored state could not be loaded by Relay.") from None
         try:
-            config = read_object(restored / CONFIG)
+            config = read_host_config(restored / CONFIG)
         except (ValueError, OSError):
-            raise BackupError("The restored host configuration is not a JSON object.") from None
+            raise BackupError("The restored Windows host configuration is invalid.") from None
         if tls_configured(config) and CERT not in files:
             raise BackupError("The snapshot is missing TLS material required by its host config.")
         if CERT in files:
@@ -206,9 +214,9 @@ def create_snapshot(root: Path, config_path: Path, day: date) -> None:
             stage.mkdir(mode=0o700)
             try:
                 files = {CONFIG: copy_private(config_path, stage / CONFIG)}
-                config = read_object(stage / CONFIG)
+                config = read_host_config(stage / CONFIG)
             except (ValueError, OSError):
-                raise BackupError("Host configuration is missing, unreadable or not a JSON object.") from None
+                raise BackupError("Windows host configuration is missing, unreadable or invalid.") from None
             keys = ("RELAY_STATE_FILE", "RELAY_WEB_ORIGIN", "RELAY_TLS_CERT", "RELAY_TLS_KEY")
             effective = {name: config.get(name) or os.environ.get(name) for name in keys}
             state = effective["RELAY_STATE_FILE"] or DEFAULT_STATE_FILE

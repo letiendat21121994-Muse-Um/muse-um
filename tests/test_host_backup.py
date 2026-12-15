@@ -77,6 +77,13 @@ class HostBackupTest(unittest.TestCase):
             backup.snapshot_name(self.day + timedelta(days=offset)) for offset in range(2, 16)
         })
 
+    def test_uses_mixed_case_windows_config_over_environment(self):
+        self.config.write_text(json.dumps({"Relay_State_File": str(self.state)}), encoding="utf-8")
+        with patch.dict(os.environ, {"RELAY_STATE_FILE": str(self.work / "missing-state.json")}):
+            backup.create_snapshot(self.root, self.config, self.day)
+        self.assertEqual((self.snapshot / backup.STATE).read_bytes(), self.state.read_bytes())
+        self.assertEqual((self.snapshot / backup.CONFIG).read_bytes(), self.config.read_bytes())
+
     def test_refuses_incomplete_or_corrupt_snapshot_without_publishing(self):
         original = self.state.read_bytes()
         self.state.unlink()
@@ -129,8 +136,8 @@ class HostBackupTest(unittest.TestCase):
              "-subj", "/CN=localhost", "-out", str(cert), "-keyout", str(key)],
             capture_output=True, check=True,
         )
-        self.write_config(RELAY_TLS_CERT=str(cert), RELAY_TLS_KEY=str(key),
-                          RELAY_WEB_ORIGIN="https://localhost")
+        self.write_config(Relay_TLS_Cert=str(cert), relay_tls_key=str(key),
+                          Relay_Web_Origin="https://localhost")
         expected = (cert.read_bytes(), key.read_bytes())
         backup.create_snapshot(self.root, self.config, self.day)
         cert.unlink()
