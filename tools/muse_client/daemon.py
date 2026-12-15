@@ -107,7 +107,7 @@ class Daemon:
         self._room_cursors = _read_dict(self.state_dir / ROOM_CURSOR_FILE)
         self._queued_ids = {msg.get("id") for msg in read_queue(self.state_dir)
                             if isinstance(msg, dict)}
-        self._dirty_rooms: set[str] = set()
+        self._live_messages: dict[str, dict[int, dict]] = {}
         self._sync_lock = asyncio.Lock()
         self._stop = asyncio.Event()
         self._sock_server = None
@@ -144,14 +144,16 @@ class Daemon:
     # -- room messages ---------------------------------------------------
     def _on_room_message(self, push: dict) -> None:
         room_id = push.get("room_id")
-        if isinstance(room_id, str):
-            self._dirty_rooms.add(room_id)
+        message = push.get("message")
+        if (isinstance(room_id, str) and isinstance(message, dict)
+                and type(message.get("seq")) is int):
+            self._live_messages.setdefault(room_id, {})[message["seq"]] = message
 
     async def _sync_room(self, room_id: str) -> None:
         async with self._sync_lock:
-            self._dirty_rooms.discard(room_id)
             assert self.client is not None and self.account_id is not None
             cursors = self._room_cursors.setdefault(self.account_id, {})
+            live = self._live_messages.setdefault(room_id, {})
             since = cursors.get(room_id, 0)
             target = None
             while target is None or since < target:
@@ -160,23 +162,31 @@ class Daemon:
                 )
                 if target is None:
                     target = page["last_seq"]
-                if page["first_seq"] > since + 1:
+                next_seq = page["next_seq"]
+                missing = page["first_seq"] - since - 1
+                if missing > sum(since < seq < page["first_seq"] for seq in live):
                     print(f"[daemon] room history no longer retains seq "
                           f"{since + 1}–{page['first_seq'] - 1}", flush=True)
-                for message in page["messages"]:
+                messages = {seq: msg for seq, msg in live.items() if seq <= next_seq}
+                messages.update((msg["seq"], msg) for msg in page["messages"])
+                for _, message in sorted(messages.items()):
                     message_id = message["id"]
                     if (message["author_account_id"] != self.account_id
                             and message_id not in self._queued_ids):
                         append_queue(message, self.state_dir)
                         self._queued_ids.add(message_id)
-                next_seq = page["next_seq"]
+                if next_seq != since:
+                    save_room_cursors(
+                        {**self._room_cursors, self.account_id: {**cursors, room_id: next_seq}},
+                        self.state_dir,
+                    )
+                for seq in messages.keys() & live.keys():
+                    del live[seq]
                 if next_seq == since:
                     break
-                save_room_cursors(
-                    {**self._room_cursors, self.account_id: {**cursors, room_id: next_seq}},
-                    self.state_dir,
-                )
                 cursors[room_id] = since = next_seq
+            if not live:
+                self._live_messages.pop(room_id, None)
 
     async def _join_room(self, room_id: str) -> dict:
         assert self.client is not None
@@ -198,6 +208,8 @@ class Daemon:
         assert self.client is not None
         result = await self.client.login(token, via_account_login=True)
         self.session_id = result.get("session_id")
+        if self.account_id != result.get("account_id"):
+            self._live_messages.clear()
         self.account_id = result.get("account_id")
         self.account_name = result.get("account_name")
         saved = _read_dict(self.state_dir / "session.json")
@@ -248,12 +260,13 @@ class Daemon:
                     await asyncio.sleep(1)
                     if self.client.disconnected:
                         break
-                    for room_id in tuple(self._dirty_rooms):
+                    for room_id in tuple(self._live_messages):
                         try:
                             await self._sync_room(room_id)
                         except RelayError as exc:
                             if exc.code != "NOT_FOUND" or room_id == self.room_id:
                                 raise
+                            self._live_messages.pop(room_id, None)
                     if asyncio.get_running_loop().time() >= next_ping:
                         await self.client.ping()
                         next_ping = asyncio.get_running_loop().time() + 30
@@ -279,7 +292,6 @@ class Daemon:
                 if self.client is not None:
                     await self.client.close()
                     self.client = None
-                self._dirty_rooms.clear()
                 self.write_status()
             if self._stop.is_set():
                 break

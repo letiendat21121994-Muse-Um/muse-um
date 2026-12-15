@@ -1571,6 +1571,23 @@ print(json.dumps(checks))
         step("daemon restart does not enqueue previously delivered assignments again",
              restarted.returncode == 0 and queue_ids() == prior + missed_ids)
 
+        async def post_burst():
+            import websockets
+
+            async with websockets.connect(WS_URL) as ws:
+                await _ws_rpc(ws, {"type": "login", "id": "burst-login", "token": acc_a["token"]})
+                await _ws_rpc(ws, {"type": "room_join", "id": "burst-join", "room_id": room_id})
+                for i in range(16):
+                    await ws.send(json.dumps({"type": "room_post", "id": f"burst-{i}",
+                                              "room_id": room_id, "text": f"live assignment {i}"}))
+                return [(await ws.recv()) for _ in range(32)]
+
+        frames = [json.loads(frame) for frame in asyncio.run(post_burst())]
+        burst = [frame["message_id"] for frame in frames if frame["type"] == "room_post_result"]
+        step("daemon queues an entire live burst larger than the Relay history cap",
+             len(burst) == 16 and wait_queue_contains(state_b, burst[-1])
+             and queue_ids() == prior + missed_ids + burst)
+
         check_hook_cadence(tmp)
         return summary()
     finally:
