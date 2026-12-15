@@ -10,6 +10,9 @@
 #               (dùng sau khi sửa hook, trước khi bật lại — xem hướng dẫn mục 9.2).
 #
 # Hành vi:
+#   - Nếu có MUSE_UM_RELAY_URL và account.token, đồng bộ trạng thái sống
+#     qua `room sync` (hoặc `room list` khi --dry-run) trước khi quét queue
+#     để tránh kẹt ở hàng đợi local cũ.
 #   - Đọc $MUSE_UM_STATE_DIR/room-queue.jsonl (mặc định ~/.cache/muse-um/).
 #   - Lấy ID các tin KHÔNG phải của mình (so author_account_id với account_id
 #     trong session.json).
@@ -27,6 +30,7 @@ STATE_DIR="${MUSE_UM_STATE_DIR:-$HOME/.cache/muse-um}"
 QUEUE_FILE="$STATE_DIR/room-queue.jsonl"
 STATE_FILE="$STATE_DIR/room-watch-state.json"
 SESSION_FILE="$STATE_DIR/session.json"
+TOKEN_FILE="$STATE_DIR/account.token"
 DISABLED_FILE="$STATE_DIR/hooks.disabled"
 
 DRY_RUN=0
@@ -55,6 +59,12 @@ scan_once() {
         return 0
     fi
 
+    # Đồng bộ trạng thái sống trước khi đọc queue để tránh đọc hàng đợi local cũ
+    # (chỉ chạy khi có MUSE_UM_RELAY_URL và account.token; --dry-run không ghi file).
+    if [ "$DRY_RUN" -eq 0 ] && [ -n "${MUSE_UM_RELAY_URL:-}" ] && [ -f "$TOKEN_FILE" ]; then
+        (cd "$REPO_DIR" && "$CLIENT_PY" -m tools.muse_client room sync >/dev/null 2>&1) || true
+    fi
+
     # Tài khoản của mình (để loại tin do mình gửi). Không có session -> coi
     # mọi tin trong queue đều là tin lạ (queue vốn chỉ chứa tin không phải
     # của mình, xem PROTOCOL.md §10).
@@ -74,6 +84,15 @@ scan_once() {
                     | (.message.id // .id // .message_id // empty)
                     | select(. != "")]' \
             "$QUEUE_FILE" 2>/dev/null || echo '[]')"
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ] && [ -n "${MUSE_UM_RELAY_URL:-}" ] && [ -f "$TOKEN_FILE" ]; then
+        LIVE_IDS_JSON="$(cd "$REPO_DIR" && "$CLIENT_PY" -m tools.muse_client room list --limit 1000 2>/dev/null | jq -s -c --arg self "$SELF" \
+            '[.[] | select((.message.author_account_id // .author_account_id // "") != $self)
+                  | (.message.id // .id // .message_id // empty)
+                  | select(. != "")]' 2>/dev/null || echo '[]')"
+        IDS_JSON="$(jq -n -c --argjson q "$IDS_JSON" --argjson live "$LIVE_IDS_JSON" \
+            '$q + ($live | map(select(. as $id | $q | index($id) | not)))')"
     fi
 
     # State "đã thấy": mảng JSON, mặc định [] nếu chưa có / hỏng.
