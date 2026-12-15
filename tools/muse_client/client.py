@@ -136,6 +136,11 @@ class RelayClient:
         self._pending.clear()
         self._invoke_waiters.clear()
 
+    @property
+    def disconnected(self) -> bool:
+        return (self.ws is None or self.ws.close_code is not None
+                or (self._reader_task is not None and self._reader_task.done()))
+
     async def __aenter__(self) -> "RelayClient":
         await self.connect()
         return self
@@ -271,8 +276,10 @@ class RelayClient:
             "room_reply", room_id=room_id, reply_to=reply_to, text=text
         )
 
-    async def room_list(self, room_id: str, limit: int = 50) -> dict:
-        return await self.request("room_list", room_id=room_id, limit=limit)
+    async def room_list(self, room_id: str, limit: int = 50, *,
+                        since_seq: int | None = None) -> dict:
+        fields = {} if since_seq is None else {"since_seq": since_seq}
+        return await self.request("room_list", room_id=room_id, limit=limit, **fields)
 
     async def room_members(self, room_id: str) -> dict:
         return await self.request("room_members", room_id=room_id)
