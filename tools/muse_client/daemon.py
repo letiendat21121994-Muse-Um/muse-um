@@ -149,6 +149,9 @@ class Daemon:
                 and type(message.get("seq")) is int):
             self._live_messages.setdefault(room_id, {})[message["seq"]] = message
 
+    def _schedule_room_sync(self, room_id: str) -> None:
+        self._live_messages.setdefault(room_id, {})
+
     async def _sync_room(self, room_id: str) -> None:
         async with self._sync_lock:
             assert self.client is not None and self.account_id is not None
@@ -188,14 +191,12 @@ class Daemon:
             if not live:
                 self._live_messages.pop(room_id, None)
 
-    async def _join_room(self, room_id: str) -> dict:
+    async def _join_room(self, room_id: str) -> None:
         assert self.client is not None
         joined = await self.client.room_join(room_id)
-        await self._sync_room(room_id)
         self.room_id = room_id
         self.room_joined = True
         self.members = joined.get("members", []) or []
-        return joined
 
     # -- connection lifecycle --------------------------------------------
     async def _login_and_join(self) -> None:
@@ -218,6 +219,7 @@ class Daemon:
         if self.room_id:
             try:
                 await self._join_room(self.room_id)
+                await self._sync_room(self.room_id)
             except RelayError as exc:
                 if exc.code not in {"NOT_FOUND", "FORBIDDEN"}:
                     raise
@@ -359,6 +361,7 @@ class Daemon:
                     # create without an extra explicit join.
                     try:
                         await self._join_room(room_id)
+                        self._schedule_room_sync(room_id)
                         saved = load_session(self.state_dir) or {}
                         saved.update(
                             {
@@ -376,6 +379,7 @@ class Daemon:
                 return {"ok": True, "room_id": room_id}
             if command == "join":
                 await self._join_room(req["room_id"])
+                self._schedule_room_sync(self.room_id)
                 saved = load_session(self.state_dir) or {}
                 saved.update(
                     {
