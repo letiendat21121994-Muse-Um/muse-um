@@ -125,13 +125,17 @@ host):
 
 ## 3. Thu hồi quyền (Offboarding) & Khôi phục
 
-- **Thu hồi quyền:** `owner` hoặc `admin` chạy `POST /api/revoke` với
-  `{"account_id": "<muse_ads_account_id>"}` (hoặc dùng nút **Thu hồi quyền đăng
-  nhập** trong Web UI):
-  - Relay đánh dấu `revoked: true`, xóa toàn bộ `token_hashes`, đóng mọi kết
-    nối WebSocket đang mở của tài khoản đó (mã đóng `4001`), và hủy cookie web
-    session.
-  - Gỡ IP Tailscale của máy đó khỏi tường lửa cổng 8000 trên host.
+- **Thu hồi quyền:** thực hiện đầy đủ theo [`SECURITY.md`](../SECURITY.md) Rule 2:
+  1. `owner` hoặc `admin` chạy `POST /api/revoke` với
+     `{"account_id": "<muse_ads_account_id>"}` (hoặc dùng nút **Thu hồi quyền
+     đăng nhập** trong Web UI): Relay đánh dấu `revoked: true`, xóa toàn bộ
+     `token_hashes`, đóng mọi kết nối WebSocket đang mở của tài khoản đó (mã
+     đóng `4001`), và hủy cookie web session.
+  2. Thu hồi quyền truy cập **tailnet** của máy thành viên đó trong Tailscale
+     admin console và gỡ IP Tailscale của máy đó khỏi tường lửa cổng 8000 trên
+     host.
+  3. Khởi động lại **Relay + Panel** trên máy host để vô hiệu hóa toàn bộ
+     live session còn lại và đổi `root_id` cũ.
 - **Khôi phục tài khoản bị thu hồi (hoặc mất token):**
   - `owner` / `admin` cấp mã pair mới (`POST /api/pair`); khi Muse Ads pair
     lại sẽ nhận token mới, các token cũ vẫn vô hiệu, và tư cách thành viên
