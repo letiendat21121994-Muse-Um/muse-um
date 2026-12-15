@@ -15,6 +15,7 @@ ACCOUNT_TOKEN_FILE = "account.token"
 TOKEN_KEY_FILE = "token-key"
 SESSION_FILE = "session.json"
 ROOM_QUEUE_FILE = "room-queue.jsonl"
+ROOM_CURSOR_FILE = "room-cursors.json"
 DAEMON_SOCK_FILE = "daemon.sock"
 DAEMON_PID_FILE = "daemon.pid"
 DAEMON_LOG_FILE = "daemon.log"
@@ -106,5 +107,31 @@ def read_queue(state_dir: Path | None = None) -> list[dict]:
 def append_queue(message: dict, state_dir: Path | None = None) -> None:
     path = state_path(ROOM_QUEUE_FILE, state_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(message, ensure_ascii=False) + "\n")
+    with path.open("a+b") as fh:
+        # Discard an incomplete tail left by an interrupted append.
+        end = fh.tell()
+        while end:
+            fh.seek(max(0, end - 4096))
+            chunk_start = fh.tell()
+            chunk = fh.read(end - chunk_start)
+            newline = chunk.rfind(b"\n")
+            if newline != -1:
+                end = chunk_start + newline + 1
+                break
+            end = chunk_start
+        fh.truncate(end)
+        fh.write((json.dumps(message, ensure_ascii=False) + "\n").encode(
+            "utf-8", errors="replace"
+        ))
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def save_room_cursors(cursors: dict, state_dir: Path | None = None) -> None:
+    path = state_path(ROOM_CURSOR_FILE, state_dir)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        json.dump(cursors, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)

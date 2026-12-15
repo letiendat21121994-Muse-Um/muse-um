@@ -1,12 +1,12 @@
 param(
-    [ValidateSet('Register', 'Check', 'Watchdog', 'Relay', 'Panel')]
+    [ValidateSet('Register', 'Check', 'Watchdog', 'Relay', 'Panel', 'Backup')]
     [string]$Mode = 'Register'
 )
 
 $ErrorActionPreference = 'Stop'
 $Repo = $PSScriptRoot
 $Python = Join-Path $Repo '.venv\Scripts\python.exe'
-$LogName = if ($Mode -in 'Watchdog', 'Relay', 'Panel') { "windows-$($Mode.ToLowerInvariant())-launcher.log" } else { 'windows-launcher.log' }
+$LogName = if ($Mode -in 'Watchdog', 'Relay', 'Panel', 'Backup') { "windows-$($Mode.ToLowerInvariant())-launcher.log" } else { 'windows-launcher.log' }
 $LauncherLog = Join-Path $Repo $LogName
 
 function Write-Launcher([string]$Message) {
@@ -61,7 +61,11 @@ try {
     }
     $ActionMode = $Mode.ToLowerInvariant()
     if ($Mode -eq 'Register') { $ActionMode = 'check' }
-    $Result = Invoke-Python $Python @('-u', '-m', 'tools.windows_host', $ActionMode)
+    if ($Mode -eq 'Backup') {
+        $Result = Invoke-Python $Python @('-u', '-m', 'relay.host_backup', 'create')
+    } else {
+        $Result = Invoke-Python $Python @('-u', '-m', 'tools.windows_host', $ActionMode)
+    }
     if ($Result -ne 0) {
         Write-Launcher "Host ${ActionMode} failed (exit $Result); inspect the log above."
         exit $Result
@@ -82,6 +86,16 @@ try {
         $Settings = New-ScheduledTaskSettingsSet @TaskSettings
         $Action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}" -Mode Watchdog' -f $PSCommandPath) -WorkingDirectory $Repo
         Register-ScheduledTask -TaskName 'Muse-UM Watchdog' -Action $Action -Trigger $Trigger -Principal $TaskPrincipal -Settings $Settings -Force | Out-Null
+
+        $BackupTriggers = @(
+            (New-ScheduledTaskTrigger -AtLogOn -User $Identity.Name)
+            (New-ScheduledTaskTrigger -Daily -At '03:00')
+        )
+        $BackupPrincipal = New-ScheduledTaskPrincipal -UserId $Identity.Name -LogonType Interactive -RunLevel Limited
+        $BackupAction = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}" -Mode Backup' -f $PSCommandPath) -WorkingDirectory $Repo
+        $BackupSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        Register-ScheduledTask -TaskName 'Muse-UM Backup' -Action $BackupAction -Trigger $BackupTriggers -Principal $BackupPrincipal -Settings $BackupSettings -Force | Out-Null
+
         foreach ($Component in 'Relay', 'Panel') {
             $OldTask = Get-ScheduledTask -TaskName "Muse-UM $Component" -ErrorAction SilentlyContinue
             if ($OldTask) {
@@ -91,6 +105,7 @@ try {
         }
         Start-ScheduledTask -TaskName 'Muse-UM Watchdog'
         Write-Launcher 'Registered and started Muse-UM Watchdog (runs at Windows boot without logon).'
+        Write-Launcher 'Registered Muse-UM Backup (at logon and daily at 03:00).'
     }
     exit 0
 } catch {

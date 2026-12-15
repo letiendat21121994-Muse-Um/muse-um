@@ -32,6 +32,7 @@ Chunked ``Transfer-Encoding`` is not supported (websockets rejects it).
 from __future__ import annotations
 
 import asyncio
+import hmac
 import http
 import ipaddress
 import json
@@ -66,6 +67,7 @@ MAX_WS_SIZE = 1_048_576
 PAIR_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I
 PAIR_CODE_LENGTH = 8
 PAIR_TTL_SECONDS = 300
+MAX_PAIR_TTL_SECONDS = 1800
 INVOKE_TIMEOUT_SECONDS = 120
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -160,7 +162,8 @@ class RelayState:
             account["token_hashes"] = account["token_hashes"][-self.max_tokens:]
         self.audit = self.audit[-self.audit_limit:]
         self.auth = auth.Auth()
-        self.pair_codes: dict[str, dict] = {}     # code -> {account_id, expires_at, used}
+        self.pair_key = secrets.token_bytes(32)
+        self.pair_codes: dict[str, dict] = {}     # HMAC -> {account_id, expires_at, recover}
         self.sessions: dict[str, dict] = {}       # session_id -> {"account_id"}
         self.panel_ws = None                      # at most one Panel connection
         self.panel_root_id: str | None = None
@@ -182,9 +185,10 @@ class RelayState:
         prior = self.accounts.get(account_id, {}).get("token_hashes", [])
         self.commit(accounts=self.accounts | {account_id: account}, event=event)
         revoked = {_token_id(digest) for digest in prior if digest not in account["token_hashes"]}
-        if revoked:
+        if revoked or account["revoked"]:
             for ws, meta in self.conn_meta.items():
-                if ws is not reply_socket and meta["account_id"] == account_id and meta.get("token_id") in revoked:
+                if (ws is not reply_socket and meta["account_id"] == account_id
+                        and (account["revoked"] or meta.get("token_id") in revoked)):
                     asyncio.create_task(ws.close(4001, "account credential revoked"))
 
     def issue_pair_token(self, account_id: str) -> str:
@@ -221,11 +225,18 @@ class RelayState:
                                "idempotency": index})
         return message
 
+    def pair_digest(self, code: str) -> str:
+        return hmac.digest(self.pair_key, code.encode("ascii"), "sha256").hex()
+
     def redeem_pair(self, code, ip, *, issue_token):
         now = time.monotonic()
         if not self.auth.rate_limit("redeem-ip", ip, 30):
             return 429, None, None
-        entry = self.pair_codes.get(code) if isinstance(code, str) else None
+        if (not isinstance(code, str) or len(code) != PAIR_CODE_LENGTH
+                or any(char not in PAIR_CODE_ALPHABET for char in code)):
+            return 401, None, None
+        digest = self.pair_digest(code)
+        entry = self.pair_codes.get(digest)
         if not entry or entry["expires_at"] <= now:
             return 401, None, None
         account_id = entry["account_id"]
@@ -247,7 +258,7 @@ class RelayState:
                     state_cookie = credential.split(";", 1)[0].split("=", 1)[1]
                     self.auth.sessions.pop(auth.digest(state_cookie), None)
                     raise
-        del self.pair_codes[code]
+        del self.pair_codes[digest]
         return 200, account_id, credential
 
     @property
@@ -642,24 +653,34 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
         if target["role"] != "member" and actor != account_id and not (
                 role == "owner" and target["role"] == "admin"):
             return _json_response(403, {"error": "cannot pair that account"})
+        ttl = body.get("ttl_seconds", PAIR_TTL_SECONDS)
+        replace_existing = body.get("replace_existing", False)
+        if (type(ttl) is not int or not PAIR_TTL_SECONDS <= ttl <= MAX_PAIR_TTL_SECONDS
+                or type(replace_existing) is not bool):
+            return _json_response(400, {"error": "ttl_seconds must be an integer from 300 to 1800; "
+                                                 "replace_existing must be a boolean"})
         if (not state.auth.rate_limit("issue-ip", _peer(connection), 30)
                 or not state.auth.rate_limit("issue-account", account_id, 5)):
             return _json_response(429, {"error": "too many pair codes"})
         now = time.monotonic()
-        state.pair_codes = {k: v for k, v in state.pair_codes.items() if v["expires_at"] > now}
-        if len(state.pair_codes) >= 1024:
+        active = {k: v for k, v in state.pair_codes.items() if v["expires_at"] > now
+                  and not (replace_existing and v["account_id"] == account_id)}
+        if len(active) >= 1024:
             return _json_response(429, {"error": "too many pair codes"})
         code = _new_pair_code()
-        while code in state.pair_codes:  # vanishingly unlikely; stay unique
+        digest = state.pair_digest(code)
+        while digest in state.pair_codes:
             code = _new_pair_code()
+            digest = state.pair_digest(code)
         state.commit(event=_event("create_pair_code", actor, account_id=account_id))
-        state.pair_codes[code] = {
+        active[digest] = {
             "account_id": account_id,
-            "expires_at": now + PAIR_TTL_SECONDS,
+            "expires_at": now + ttl,
             "recover": target["revoked"],
         }
+        state.pair_codes = active
         log.info("pair code created for %s", _short(account_id))
-        return _json_response(200, {"code": code, "expires_in": PAIR_TTL_SECONDS})
+        return _json_response(200, {"code": code, "expires_in": ttl})
 
     # -- GET /api/rooms ------------------------------------------------------
     if path == "/api/rooms" and method == "GET":

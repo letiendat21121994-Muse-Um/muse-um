@@ -185,7 +185,7 @@ class HostTest(unittest.TestCase):
         self.assertIn("Missing .venv", log)
 
     @unittest.skipUnless(sys.platform == "win32", "Requires Windows PowerShell")
-    def test_preflight_can_log_while_watchdog_is_running(self):
+    def test_preflight_and_backup_can_log_while_watchdog_is_running(self):
         script = self.repo / "windows-autostart.ps1"
         shutil.copyfile(host.REPO / script.name, script)
         subprocess.run([sys.executable, "-m", "venv", "--without-pip", ".venv"],
@@ -204,6 +204,15 @@ class HostTest(unittest.TestCase):
             "    print('Preflight ran')\n",
             encoding="utf-8",
         )
+        relay = self.repo / "relay"
+        relay.mkdir()
+        (relay / "host_backup.py").write_text(
+            "import sys\n"
+            "assert sys.argv[1:] == ['create']\n"
+            "print('Backup ran')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
         launcher = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
                     "RemoteSigned", "-File", str(script), "-Mode"]
         watchdog = subprocess.Popen([*launcher, "Watchdog"], cwd=self.repo, stdout=subprocess.DEVNULL)
@@ -215,6 +224,8 @@ class HostTest(unittest.TestCase):
                 time.sleep(0.05)
             check = subprocess.run([*launcher, "Check"], cwd=self.repo, capture_output=True, timeout=15)
             self.assertEqual(check.returncode, 0, check.stderr)
+            backup = subprocess.run([*launcher, "Backup"], cwd=self.repo, capture_output=True, timeout=15)
+            self.assertEqual(backup.returncode, 1, backup.stderr)
             self.assertIsNone(watchdog.poll())
         finally:
             (self.repo / "stop").touch()
@@ -225,3 +236,4 @@ class HostTest(unittest.TestCase):
                 watchdog.wait()
         self.assertIn("Preflight ran", (self.repo / "windows-launcher.log").read_text(encoding="utf-8-sig"))
         self.assertIn("Watchdog ready", (self.repo / "windows-watchdog-launcher.log").read_text(encoding="utf-8-sig"))
+        self.assertIn("Backup ran", (self.repo / "windows-backup-launcher.log").read_text(encoding="utf-8-sig"))

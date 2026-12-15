@@ -42,9 +42,9 @@ trỏ đến **cùng file** trước khi chạy:
 ```
 
 Lưu account ID và token vào password manager; token chỉ hiện một lần. Nếu mất
-quyền, dừng task Relay, chạy `python -m relay.bootstrap owner --recover <account-id>`
+quyền, dừng task `Muse-UM Watchdog`, chạy `python -m relay.bootstrap owner --recover <account-id>`
 (hoặc dùng `admin` cho tài khoản admin) trên host với quyền ghi state, rồi chạy
-lại Relay. Recovery thay token cũ và giữ membership/lịch sử.
+lại watchdog. Recovery thay token cũ và giữ membership/lịch sử.
 
 Trong config local, đặt `RELAY_WEB_ORIGIN` bằng URL HTTPS chính xác dùng trên
 Chrome (kèm port nếu không phải 443), `RELAY_TLS_CERT` và `RELAY_TLS_KEY` bằng
@@ -66,6 +66,8 @@ không có cờ Secure. Không bật Funnel, tunnel hoặc port-forward.
 Unblock-File -LiteralPath .\windows-autostart.ps1
 # Dừng Relay/Panel chạy thủ công trước khi cài watchdog.
 .\windows-autostart.bat
+# Sau khi đã bootstrap hoặc Relay đã tạo file state:
+Start-ScheduledTask -TaskName 'Muse-UM Backup'
 ```
 
 Launcher tạo `.venv` nếu thiếu, kiểm tra dependencies và config, tắt hai task
@@ -83,6 +85,11 @@ Relay đang tắt, xem file local. Lỗi launcher lúc boot ghi vào
 'Muse-UM Watchdog'` / `Start-ScheduledTask -TaskName 'Muse-UM Watchdog'`.
 Chỉ cho phép các IP Tailscale đã duyệt qua firewall, không bind mọi
 interface và **không forward port 8000 ra Internet**.
+
+Task `Muse-UM Backup` chạy lúc 03:00 giờ Windows (khi tài khoản đang
+đăng nhập) và khi đăng nhập, giữ
+14 ngày có bản sao lưu đã kiểm chứng. Xem [sao lưu và khôi phục host](docs/host-backup-restore.md)
+để kiểm tra task và diễn tập khôi phục mà không chạm Relay đang chạy.
 
 Test mô phỏng host sau khi cài dependencies:
 `.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_windows_host.py -v`.
@@ -168,8 +175,10 @@ Logs: `.quickstart/relay.log`, `.quickstart/panel.log`.
 
 ```bash
 .venv/bin/python tests/test_e2e.py
+.venv/bin/python tests/test_member_onboarding.py
 ```
 
 Test E2E chạy thật toàn bộ chuỗi (Relay + Panel + 2 client + phòng +
 invoke + upload chunked ~600 KB + SHA-256), in `[PASS]`/`[FAIL]` từng bước.
-Chi tiết trong `README.md` mục 14.
+Chi tiết trong `README.md` mục 14; quy trình nối thành viên thứ ba (Muse Ads)
+và phân quyền `member` xem tại [`docs/muse-ads-onboarding.md`](docs/muse-ads-onboarding.md).

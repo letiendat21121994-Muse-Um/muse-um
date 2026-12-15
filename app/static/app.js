@@ -193,9 +193,13 @@ submit("account", async fields => {
   $("account").reset();
   await refreshAccounts();
 });
-submit("pair", async fields => {
-  const pair = await api("pair", fields);
-  secret("Mã pair dùng một lần, hết hạn sau 5 phút: " + pair.code);
+submit("pair", async ({account_id, ttl_seconds, replace_existing}) => {
+  secret();
+  const pair = await api("pair", {
+    account_id, ttl_seconds: Number(ttl_seconds), replace_existing: replace_existing === "on"
+  });
+  $("status").textContent = "";
+  secret("Mã pair dùng một lần, hết hạn sau " + pair.expires_in / 60 + " phút: " + pair.code);
 });
 submit("create", async fields => {
   await api("rooms", fields);
