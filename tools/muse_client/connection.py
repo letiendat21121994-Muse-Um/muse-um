@@ -57,6 +57,9 @@ class Route:
         relay_endpoint(self.relay_url)
         if self.mode not in ("direct", "proxy", "forwarder"):
             raise ValueError("Invalid route mode.")
+        if self.mode == "forwarder" and urlsplit(self.relay_url).scheme not in ("https", "wss"):
+            raise RouteError("FORWARDER_TLS_REQUIRED",
+                             "Use HTTPS/WSS with a trusted Relay certificate for forwarder mode.")
         if self.mode != "direct":
             if not self.proxy:
                 raise ValueError("Specify an HTTP tunnel proxy URL and port.")

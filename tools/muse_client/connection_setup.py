@@ -58,9 +58,9 @@ async def select_route(relay_url, mode, proxy, listen_port, expected_tailnet, re
         ("direct",) if mode == "auto" else (mode,)
     )
     for candidate in modes:
-        route = Route(relay_url, candidate, proxy if candidate != "direct" else None,
-                      listen_port, expected_tailnet)
         try:
+            route = Route(relay_url, candidate, proxy if candidate != "direct" else None,
+                          listen_port, expected_tailnet)
             if candidate == "forwarder":
                 server = await Forwarder(route).start(0)
                 async with server:

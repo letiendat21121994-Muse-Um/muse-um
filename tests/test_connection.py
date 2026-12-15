@@ -3,9 +3,12 @@ import asyncio
 import json
 import os
 import shlex
+import shutil
+import ssl
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,17 +22,20 @@ from tools.muse_client.forwarder import _copy
 
 class ConnectionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.relay_port = await self.start_relay()
+        self.relay_url = f"http://127.0.0.1:{self.relay_port}"
+        self.targets = []
+
+    async def start_relay(self, tls=None):
         async def relay(ws):
             async for message in ws:
                 request = json.loads(message)
                 await ws.send(json.dumps({"type": "status_result", "id": request["id"]}))
 
-        self.relay = await websockets.serve(relay, "127.0.0.1", 0)
-        self.addAsyncCleanup(self.relay.wait_closed)
-        self.addCleanup(self.relay.close)
-        self.relay_port = self.relay.sockets[0].getsockname()[1]
-        self.relay_url = f"http://127.0.0.1:{self.relay_port}"
-        self.targets = []
+        server = await websockets.serve(relay, "127.0.0.1", 0, ssl=tls)
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(server.close)
+        return server.sockets[0].getsockname()[1]
 
     async def proxy(self, behavior="tunnel"):
         async def handle(reader, writer):
@@ -101,7 +107,12 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                 await select_route(self.relay_url, "auto", None, 8879, "right.invalid", self.fail)
             self.assertEqual(unverified.exception.code, "TAILNET_UNVERIFIED")
 
-    @unittest.skipUnless(os.name == "posix", "Linux service process simulation")
+    async def test_forwarder_requires_authenticated_relay_tls(self):
+        with self.assertRaises(RouteError) as error:
+            Route(self.relay_url, "forwarder", "http://127.0.0.1:1")
+        self.assertEqual(error.exception.code, "FORWARDER_TLS_REQUIRED")
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("openssl"), "needs systemd-style paths and OpenSSL")
     async def test_forwarder_relaunch_uses_same_saved_route(self):
         proxy = await self.proxy()
         reservation = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
@@ -110,7 +121,20 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         await reservation.wait_closed()
         with tempfile.TemporaryDirectory(prefix="muse VM ") as directory:
             state = Path(directory)
-            route = Route(self.relay_url, "forwarder", proxy, port)
+            cert, key = state / "cert.pem", state / "key.pem"
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                 "-subj", "/CN=relay.invalid", "-addext", "subjectAltName=DNS:relay.invalid",
+                 "-keyout", str(key), "-out", str(cert)],
+                check=True, capture_output=True,
+            )
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(cert, key)
+            self.relay_port = await self.start_relay(tls)
+            trusted = patch.dict(os.environ, {"SSL_CERT_FILE": str(cert)})
+            trusted.start()
+            self.addCleanup(trusted.stop)
+            route = Route(f"https://relay.invalid:{self.relay_port}", "forwarder", proxy, port)
             route.save(state)
             with patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}), patch(
                     "tools.muse_client.connection_setup.subprocess.run") as run:
@@ -132,6 +156,9 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                     process = await asyncio.create_subprocess_exec(*argv, cwd=cwd, stdout=subprocess.DEVNULL,
                                                                    stderr=subprocess.DEVNULL)
                     await verify_service(route)
+                    with self.assertRaises(RouteError) as untrusted:
+                        await probe(replace(route, relay_url=route.relay_url.replace("relay.invalid", "other.invalid")))
+                    self.assertEqual(untrusted.exception.code, "RELAY_TLS_CERT")
                     # The WebSocket Host remains the Relay; ambient proxy cannot hijack the route.
                     with patch.dict(os.environ, {"MUSE_UM_RELAY_URL": "", "MUSE_UM_PROXY": "",
                                                  "MUSE_UM_STATE_DIR": directory,
@@ -148,7 +175,7 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                     process.kill()
                     await process.wait()
             self.assertEqual({target.decode() for target in self.targets},
-                             {f"127.0.0.1:{self.relay_port}"})
+                             {f"relay.invalid:{self.relay_port}"})
 
 
 if __name__ == "__main__":

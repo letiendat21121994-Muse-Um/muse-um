@@ -160,6 +160,8 @@ upstream client, không chạy `tailscaled`:**
   WebSocket (và xác thực TLS nếu dùng HTTPS) trước khi lưu `connection.json`
   trong state dir. Dùng đúng URL Relay đã cấu hình; bỏ `--proxy` nếu máy đi
   direct, hoặc chọn `--mode forwarder` để buộc dùng forwarder.
+- Forwarder bắt buộc dùng HTTPS/WSS và certificate Relay được client tin cậy;
+  dùng hostname có trong certificate để xác thực Relay qua loopback.
 - `WRONG_TAILNET`: đối chiếu MagicDNS suffix với quản trị viên và enroll lại
   đúng tailnet; “Connected” một mình không đủ. Việc nhận diện sai tailnet cần
   `--expected-tailnet` và `tailscale status --json`; nếu client không trả
