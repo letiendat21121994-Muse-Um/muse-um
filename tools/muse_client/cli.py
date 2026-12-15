@@ -23,6 +23,7 @@ from .client import (
     RelayError,
     require_relay_url,
 )
+from . import diagnose
 from .daemon import daemon_call, daemon_restart, daemon_start, daemon_status, daemon_stop, run_daemon
 from .state import (
     get_state_dir,
@@ -39,6 +40,9 @@ PAIR_CODE_RE = re.compile(r"^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{8}$")
 
 def _fail(message: str, code: int = 1) -> int:
     print(f"error: {message}", file=sys.stderr)
+    if message.startswith("APP_OFFLINE"):
+        print("hint: run 'python -m tools.muse_client diagnose' to find the failing hop",
+              file=sys.stderr)
     return code
 
 
@@ -398,6 +402,18 @@ def cmd_read_file(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_diagnose(args: argparse.Namespace) -> int:
+    report = diagnose.run(timeout=args.timeout, do_login=not args.no_login,
+                          check_daemon_hop=not args.no_daemon)
+    if args.redact:
+        diagnose.redact(report)
+    if args.json:
+        print(json.dumps(diagnose.as_dict(report), ensure_ascii=False, indent=2))
+    else:
+        print(diagnose.render(report))
+    return 0 if report.first_failure is None else 1
+
+
 # ---------------------------------------------------------------------
 # Argument parsing
 # ---------------------------------------------------------------------
@@ -467,6 +483,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.add_argument("--root-id", default=None)
     p_read.add_argument("--out", default=None)
     p_read.set_defaults(func=cmd_read_file)
+
+    p_diag = sub.add_parser(
+        "diagnose",
+        help="check the connection hop by hop and print cause + fix per failing hop",
+    )
+    p_diag.add_argument("--timeout", type=float, default=5.0, help="seconds per hop")
+    p_diag.add_argument("--json", action="store_true")
+    p_diag.add_argument("--no-login", action="store_true",
+                        help="stop after the WebSocket ping (no login / room check)")
+    p_diag.add_argument("--no-daemon", action="store_true", help="skip the daemon hop")
+    p_diag.add_argument("--redact", action="store_true",
+                        help="hide Relay/proxy hosts (for pasting into a room or report)")
+    p_diag.set_defaults(func=cmd_diagnose)
 
     return parser
 

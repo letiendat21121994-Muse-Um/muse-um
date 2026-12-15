@@ -42,6 +42,8 @@ What it does (see PROTOCOL.md for the contract each step checks):
      Windows service module import without pywin32 on Linux.
   14. GET /health -> 200 (re-checked at the end).
   15. Restart Relay with both daemons alive and verify durable room state.
+  16. Replay offline messages once and check both hook cadences.
+  16. Replay offline messages once and check both hook cadences.
 
 Every step prints [PASS]/[FAIL]; the exit code is non-zero if any step
 fails. All child processes are terminated and temp dirs removed on exit.
@@ -294,6 +296,68 @@ def wait_queue_contains(state_dir: Path, msg_id: str, timeout: float = 20.0) -> 
         except Exception:
             return False
     return bool(wait_for(_check, timeout, interval=0.5))
+
+
+def check_hook_cadence(tmp: Path) -> None:
+    state = tmp / "watch-cadence"
+    state.mkdir()
+    (state / "hooks.disabled").touch()
+    watchers = (("muse-room-watch", "MUSE_UM_ROOM_WATCH_INTERVAL_S", 5, 0.3),
+                ("muse-daemon-watch", "MUSE_UM_DAEMON_WATCH_INTERVAL_S", 60, 0.5))
+
+    def cycles(name):
+        path = state / (name + ".log")
+        try:
+            return [json.loads(line) for line in path.read_text().splitlines()]
+        except (FileNotFoundError, ValueError):
+            return []
+
+    running = []
+    try:
+        for name, key, default, interval in watchers:
+            argv = ["bash", str(REPO_ROOT / "hooks" / (name + ".sh"))]
+            env = client_env(state)
+            env.pop(key, None)
+            once = subprocess.run(argv, env=env, timeout=5, capture_output=True)
+            entries = cycles(name)
+            step(f"{name}: defaults to {default}s in one-shot mode",
+                 once.returncode == 0 and len(entries) == 1
+                 and entries[0]["mode"] == "once"
+                 and entries[0]["configured_interval_s"] == default)
+            p = subprocess.Popen([*argv, "--loop"], env={**env, key: str(interval)},
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+            running.append((p, name, interval))
+
+        def loop_cycles(name):
+            entries = [entry for entry in cycles(name) if entry["mode"] == "loop"]
+            return entries[1:3] if len(entries) >= 3 else None
+
+        for _, name, interval in running:
+            entries = wait_for(lambda: loop_cycles(name), 5, interval=0.05)
+            step(f"{name}: logs measured start-to-start loop cadence with override",
+                 bool(entries) and all(entry["timestamp"]
+                     and entry["configured_interval_s"] == interval
+                     and interval - 0.03 <= entry["actual_interval_s"] <= interval + 0.25
+                     for entry in entries))
+    finally:
+        for p, _, _ in running:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGTERM)
+            p.wait(timeout=5)
+
+    (state / "hooks.disabled").unlink()
+    ids = [f"test-message-{i}" for i in range(201)]
+    (state / "room-queue.jsonl").write_text("".join(
+        json.dumps({"id": msg_id, "author_account_id": "test-author"}) + "\n"
+        for msg_id in ids
+    ))
+    argv = ["bash", str(REPO_ROOT / "hooks" / "muse-room-watch.sh")]
+    first = subprocess.run(argv, env=client_env(state), timeout=5, capture_output=True, text=True)
+    second = subprocess.run(argv, env=client_env(state), timeout=5, capture_output=True, text=True)
+    step("room watcher does not wake again for delivered messages outside its 200-ID window",
+         first.returncode == second.returncode == 0
+         and first.stdout.split() == ["WAKE", *ids] and not second.stdout)
 
 
 # ------------------------------------------------------------- raw WS -----
@@ -1117,12 +1181,15 @@ asyncio.run(check())
         check = subprocess.run(
             [PY, "-c", '''
 import asyncio
+from contextlib import redirect_stdout
 import json
 import os
 import sys
 from pathlib import Path
 from tools.muse_client import ipc, winservice
+from tools.muse_client.client import RelayError
 from tools.muse_client.daemon import Daemon, _last_room
+from tools.muse_client.state import read_queue
 
 state = Path(sys.argv[1])
 other = state.parent / "other-state-ipc"
@@ -1200,6 +1267,34 @@ async def startup_status():
 
 checks["legacy_status"] = asyncio.run(startup_status())
 checks["framing"] = asyncio.run(framing())
+
+async def rollback_buffer():
+    rollback_state = state / "rollback-buffer"
+    rollback_state.mkdir()
+    daemon = Daemon("http://127.0.0.1:1", rollback_state)
+    daemon.account_id = "receiver"
+    daemon._room_cursors = {"receiver": {"room": 16}}
+
+    def message(seq, msg_id):
+        return {"seq": seq, "id": msg_id, "author_account_id": "sender"}
+
+    daemon._on_room_message({"room_id": "room", "message": message(8, "rolled-back")})
+    daemon.login_attempts += 1
+    daemon._on_room_message({"room_id": "room", "message": message(7, "new-live")})
+
+    class RestoredRelay:
+        async def room_list(self, room_id, *, limit, since_seq):
+            if since_seq > 12:
+                raise RelayError("BAD_MESSAGE", "invalid cursor or limit")
+            return {"first_seq": 9, "last_seq": 12, "next_seq": 12,
+                    "messages": [message(seq, str(seq)) for seq in range(9, 13)]}
+
+    daemon.client = RestoredRelay()
+    await daemon._sync_room("room")
+    return [m["id"] for m in read_queue(rollback_state)] == ["new-live", "9", "10", "11", "12"]
+
+with redirect_stdout(sys.stderr):
+    checks["rollback_buffer"] = asyncio.run(rollback_buffer())
 print(json.dumps(checks))
 ''', str(ipc_state)],
             cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15)
@@ -1215,6 +1310,8 @@ print(json.dumps(checks))
         step("winservice imports on Linux without pywin32", checks.get("service_import", False), detail)
         step("IPC newline framing: no half-close, large request, invalid/empty JSON, cleanup",
              checks.get("framing", False), detail)
+        step("Relay rollback discards stale buffered pushes but keeps new connection pushes",
+             checks.get("rollback_buffer", False), detail)
         check = subprocess.run(
             [PY, "-m", "unittest", "discover", "-s", "tests", "-p", "test_winpipe.py"],
             cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15)
@@ -1266,6 +1363,16 @@ print(json.dumps(checks))
 
         relay.kill()
         relay.wait(timeout=5)
+        def daemon_retrying() -> bool:
+            status = json.loads(run_client(state_b, "daemon", "status", "--json").stdout)
+            return status.get("ok") and not status.get("connected") and bool(status.get("last_error"))
+
+        step("same daemon enters retry while Relay is down", bool(wait_for(daemon_retrying, 15)))
+        watch = subprocess.run(["bash", str(REPO_ROOT / "hooks" / "muse-daemon-watch.sh")],
+                               env=client_env(state_b), capture_output=True, text=True, timeout=10)
+        step("watchdog does not restart a responsive daemon during Relay outage",
+             watch.returncode == 0 and "leaving reconnect to daemon" in watch.stdout
+             and (state_b / "daemon.pid").read_text() == pid_before)
         relay = start_proc(relay_argv, relay_env, log_dir / "relay.log")
         ok = wait_for(lambda: http_json("GET", "/api/status", timeout=2)[1]
                       .get("panel_online") is True, 30)
@@ -1471,6 +1578,143 @@ print(json.dumps(checks))
              http_json("POST", "/api/logout", {}, authenticated=False, headers=browser)[0] == 200
              and http_json("GET", "/api/session", authenticated=False, headers=browser)[0] == 401)
 
+        # --- 16. Catch up while starting a daemon that missed several posts ---
+        queue_path = state_b / "room-queue.jsonl"
+        def queue_ids():
+            return [json.loads(line)["id"] for line in queue_path.read_text().splitlines()]
+
+        wait_queue_contains(state_b, created[1]["id"])
+        stopped = run_client(state_b, "daemon", "stop")
+        prior = queue_ids()
+        missed = [http_json("POST", messages_path,
+                            {"text": text, "idempotency_key": f"offline-{i}"},
+                            authenticated=False, headers=room_headers)
+                  for i, text in enumerate(("offline assignment \ud800", "offline assignment 2"))]
+        missed_ids = [reply.get("id") for _, reply in missed]
+        step("two assignments reach the Relay while absent from the stopped daemon's queue",
+             stopped.returncode == 0 and all(status == 200 for status, _ in missed)
+             and queue_ids() == prior and not any(msg_id in prior for msg_id in missed_ids))
+
+        daemon_headers = {"Authorization": "Bearer " + acc_b["token"]}
+        step("browser-side acknowledgment does not stand in for local delivery",
+             http_json("POST", f"/api/rooms/{room_id}/ack", {"seq": missed[-1][1]["seq"]},
+                       authenticated=False, headers=daemon_headers)[0] == 200)
+        started = run_client(state_b, "daemon", "start")
+        step("rejoined daemon delivers both offline assignments exactly once in seq order",
+             started.returncode == 0 and bool(wait_for(lambda: daemon_room_joined(state_b), 20))
+             and queue_ids() == prior + missed_ids)
+        step("malformed Unicode does not prevent reading the replayed queue from the CLI",
+             run_client(state_b, "room", "list", "--limit", "100").returncode == 0)
+        restarted = run_client(state_b, "daemon", "restart", "--timeout", "20")
+        step("daemon restart does not enqueue previously delivered assignments again",
+             restarted.returncode == 0 and queue_ids() == prior + missed_ids)
+
+        pre_burst_state = relay_state_path.read_bytes()
+        async def post_burst():
+            import websockets
+
+            async with websockets.connect(WS_URL) as ws:
+                await _ws_rpc(ws, {"type": "login", "id": "burst-login", "token": acc_a["token"]})
+                await _ws_rpc(ws, {"type": "room_join", "id": "burst-join", "room_id": room_id})
+                for i in range(16):
+                    await ws.send(json.dumps({"type": "room_post", "id": f"burst-{i}",
+                                              "room_id": room_id, "text": f"live assignment {i}"}))
+                return [await asyncio.wait_for(ws.recv(), 5) for _ in range(32)]
+
+        frames = [json.loads(frame) for frame in asyncio.run(post_burst())]
+        burst = [frame["message_id"] for frame in frames if frame["type"] == "room_post_result"]
+        step("daemon queues an entire live burst larger than the Relay history cap",
+             len(burst) == 16 and wait_queue_contains(state_b, burst[-1])
+             and queue_ids() == prior + missed_ids + burst)
+
+        # Inject one transport failure into the real daemon, between the
+        # restored Relay's cursor rejection and its first replay response.
+        run_client(state_b, "daemon", "stop").check_returncode()
+        fault_path = tmp / "rollback-fault.json"
+        fault_daemon = start_proc([PY, "-c", '''
+import asyncio
+import json
+import sys
+from pathlib import Path
+from tools.muse_client import daemon
+from tools.muse_client.client import RelayClient, RelayError, require_relay_url
+from tools.muse_client.token_crypto import load_token
+
+sender_state, fault_path = map(Path, sys.argv[1:])
+runner = daemon.Daemon(require_relay_url())
+
+class DisconnectDuringReplay(RelayClient):
+    rejected = False
+
+    async def room_list(self, room_id, limit=50, *, since_seq=None):
+        if self.rejected and since_seq == 0 and not fault_path.exists():
+            async with RelayClient(self.relay_url) as sender:
+                await sender.login(load_token(sender_state), via_account_login=True)
+                await sender.room_join(room_id)
+                first = await sender.room_post(room_id, "assignment on the restored connection")
+                for _ in range(100):
+                    if first["seq"] in runner._live_messages.get(room_id, {}):
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    raise RuntimeError("restored daemon did not receive the live push")
+                await self.ws.close()
+                later = [await sender.room_post(room_id, f"assignment during retry {i}")
+                         for i in range(6)]
+            fault_path.write_text(json.dumps({
+                "ids": [msg["message_id"] for msg in [first, *later]],
+                "first_seq": first["seq"],
+                "attempt": runner.login_attempts,
+            }))
+        try:
+            return await super().room_list(room_id, limit, since_seq=since_seq)
+        except RelayError as exc:
+            if exc.code == "BAD_MESSAGE" and exc.message == "invalid cursor or limit":
+                self.rejected = True
+            raise
+
+daemon.RelayClient = DisconnectDuringReplay
+asyncio.run(runner.run())
+''', str(state_a), str(fault_path)], client_env(state_b), log_dir / "rollback-daemon.log")
+        if not step("fault-injected daemon joins Relay before backup restore",
+                    bool(wait_for(lambda: daemon_room_joined(state_b), 15))):
+            return summary()
+
+        # Restore a valid snapshot with the same room but lower seq.
+        relay.kill()
+        relay.wait(timeout=5)
+        relay_state_path.write_bytes(pre_burst_state)
+        relay = start_proc(relay_argv, relay_env, log_dir / "relay.log")
+        ready = wait_for(lambda: http_json("GET", "/api/status", timeout=2)[1]
+                         .get("panel_online") is True, 30)
+        def resumed_after_fault():
+            if not fault_path.exists():
+                return False
+            fault = json.loads(fault_path.read_text())
+            state = json.loads(run_client(state_b, "daemon", "status", "--json").stdout)
+            return fault if (state.get("connected") and state.get("room_joined")
+                             and state["login_attempts"] > fault["attempt"]) else False
+
+        fault = ready and wait_for(resumed_after_fault, 30)
+        if not step("restored Relay connection drops mid-catch-up and same daemon reconnects",
+                    bool(fault) and int((state_b / "daemon.pid").read_text()) == fault_daemon.pid):
+            return summary()
+        history_after_retry = asyncio.run(ws_room_history(acc_a["token"], room_id))
+        caught_up = prior + missed_ids + burst + fault["ids"]
+        step("interrupted rollback replay keeps trimmed live push and queues all assignments once",
+             [m["id"] for m in history_after_retry] == fault["ids"][1:]
+             and history_after_retry[0]["seq"] == fault["first_seq"] + 1
+             and queue_ids() == caught_up)
+        status, new_message = http_json(
+            "POST", messages_path, {"text": "assignment after restore",
+                                    "idempotency_key": "after-restore"},
+            authenticated=False, headers=room_headers,
+        )
+        step("daemon recovers after Relay restores an older seq and delivers the new message once",
+             status == 200 and wait_queue_contains(state_b, new_message["id"])
+             and queue_ids() == caught_up + [new_message["id"]])
+
+        check_hook_cadence(tmp)
         return summary()
     finally:
         # Daemons first (clean shutdown via the CLI), then Relay/Panel.

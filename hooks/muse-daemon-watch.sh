@@ -5,7 +5,7 @@
 #   hooks/muse-daemon-watch.sh [--loop]
 #
 #   - Chạy `daemon status --json`.
-#   - Nếu chưa kết nối hoặc chưa vào phòng -> gọi hooks/recover-daemon.sh
+#   - Để daemon đang chạy tự nối lại; chỉ khôi phục nếu daemon không phản hồi.
 #     (quy trình khôi phục, PROTOCOL.md §13 / hướng dẫn gốc mục 10).
 #   - Nếu file hooks.disabled tồn tại (đang khôi phục) -> im lặng, exit 0.
 #
@@ -26,11 +26,8 @@ for arg in "$@"; do
     esac
 done
 
-if [ -x "$REPO_DIR/.venv/bin/python" ]; then
-    CLIENT_PY="$REPO_DIR/.venv/bin/python"
-else
-    CLIENT_PY="python3"
-fi
+source "$REPO_DIR/hooks/watch-cycle.sh"
+watch_init MUSE_UM_DAEMON_WATCH_INTERVAL_S muse-daemon-watch 60 || exit $?
 
 check_once() {
     if [ -f "$DISABLED_FILE" ]; then
@@ -38,16 +35,25 @@ check_once() {
         return 0
     fi
 
-    STATUS_OUT="$(cd "$REPO_DIR" && "$CLIENT_PY" -m tools.muse_client daemon status --json 2>&1)"
+    STATUS_OUT="$(cd "$REPO_DIR" && "$CLIENT_PY" -m tools.muse_client daemon status --json 2>/dev/null)"
     STATUS_RC=$?
 
-    if [ $STATUS_RC -eq 0 ] && printf '%s\n' "$STATUS_OUT" | "$CLIENT_PY" -c 'import json, sys; s = json.load(sys.stdin); sys.exit(0 if s.get("connected") and s.get("room_joined") else 1)'; then
-        echo "$(date '+%Y-%m-%d %H:%M:%S') daemon-watch: connected: true"
-        return 0
+    if [ "$STATUS_RC" -eq 0 ]; then
+        HEALTH="$(printf '%s\n' "$STATUS_OUT" | "$CLIENT_PY" -c '
+import json, sys
+s = json.load(sys.stdin)
+if s.get("connected") and s.get("room_joined"):
+    print("connected: true")
+elif s.get("ok") and s.get("daemon") == "running":
+    print("daemon running; leaving reconnect to daemon")
+' 2>/dev/null)"
+        if [ -n "$HEALTH" ]; then
+            echo "$(date '+%Y-%m-%d %H:%M:%S') daemon-watch: $HEALTH"
+            return 0
+        fi
     fi
 
-    echo "$(date '+%Y-%m-%d %H:%M:%S') daemon-watch: daemon NOT connected (rc=$STATUS_RC), running recovery"
-    printf '%s\n' "$STATUS_OUT" | sed 's/^/daemon-watch: status: /'
+    echo "$(date '+%Y-%m-%d %H:%M:%S') daemon-watch: daemon not responding, running recovery"
     if [ ! -x "$RECOVER_SCRIPT" ]; then
         echo "daemon-watch: recover script not found/executable: $RECOVER_SCRIPT" >&2
         return 1
@@ -56,11 +62,4 @@ check_once() {
     return $?
 }
 
-if [ "$LOOP" -eq 1 ]; then
-    while true; do
-        check_once || true
-        sleep 60
-    done
-else
-    check_once
-fi
+watch_run check_once
