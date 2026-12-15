@@ -110,7 +110,7 @@ async def connect_route(ws_url: str, route: Route, **kwargs):
     except OSError as exc:
         if route.mode == "forwarder":
             raise RouteError(
-                "FORWARDER_UNREACHABLE", "Check systemctl --user status muse-connect-forwarder."
+                "FORWARDER_UNREACHABLE", "Check systemctl --user status 'muse-connect-forwarder-*.service'."
             ) from exc
         if route.mode == "proxy":
             raise RouteError("PROXY_UNREACHABLE", "Check tunnel proxy host and port.") from exc

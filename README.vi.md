@@ -169,8 +169,9 @@ upstream client, không chạy `tailscaled`:**
 - `PROXY_CONNECT_REJECTED` / `TUNNEL_NO_RELAY_RESPONSE`: kiểm tra cổng proxy,
   quyền truy cập đích và bind của Relay. Forwarder chỉ nghe loopback; mode
   này cần Linux/systemd user manager và quyền bật lingering để chạy sau reboot,
-  không cần đăng nhập. Xem `systemctl --user status muse-connect-forwarder` hoặc
-  `journalctl --user -u muse-connect-forwarder`. Nếu không bật được lingering,
+  không cần đăng nhập. Mỗi state dir dùng một service riêng và cần listen port
+  riêng (đặt `--listen-port`). Xem `systemctl --user status 'muse-connect-forwarder-*.service'`
+  hoặc `journalctl --user -u 'muse-connect-forwarder-*.service'`. Nếu không bật được lingering,
   nhờ quản trị viên VM bật rồi chạy lại setup.
 - Client dùng route đã lưu; bỏ các override `MUSE_UM_PROXY` và
   `MUSE_UM_RELAY_URL` cũ. Nếu dùng state dir riêng, đặt cùng

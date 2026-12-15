@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -17,7 +18,9 @@ from .connection import CONFIG_FILE, Route, RouteError, connect_route, load_rout
 from .forwarder import Forwarder, open_tunnel
 from .state import get_state_dir, write_text_private
 
-UNIT = "muse-connect-forwarder.service"
+def forwarder_unit(state_dir: Path) -> str:
+    profile = hashlib.sha256(os.fsencode(state_dir.resolve())).hexdigest()[:24]
+    return f"muse-connect-forwarder-{profile}.service"
 
 
 def check_tailnet(expected: str | None) -> None:
@@ -104,7 +107,8 @@ def install_service(state_dir: Path) -> None:
         ) from exc
     unit_dir = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd" / "user"
     repo = Path(__file__).resolve().parents[2]
-    write_text_private(unit_dir / UNIT, f"""[Unit]
+    unit = forwarder_unit(state_dir)
+    write_text_private(unit_dir / unit, f"""[Unit]
 Description=Muse Um loopback CONNECT forwarder
 StartLimitIntervalSec=0
 
@@ -118,8 +122,8 @@ RestartSec=2
 WantedBy=default.target
 """)
     _systemctl("daemon-reload")
-    _systemctl("enable", UNIT)
-    _systemctl("restart", UNIT)
+    _systemctl("enable", unit)
+    _systemctl("restart", unit)
 
 
 async def verify_service(route: Route) -> None:
@@ -134,6 +138,7 @@ async def verify_service(route: Route) -> None:
 
 
 def save_setup(route: Route, state_dir: Path) -> None:
+    unit = forwarder_unit(state_dir)
     try:
         old = load_route(state_dir)
     except RouteError:
@@ -150,15 +155,15 @@ def save_setup(route: Route, state_dir: Path) -> None:
                 (state_dir / CONFIG_FILE).unlink(missing_ok=True)
             try:
                 if old and old.mode == "forwarder":
-                    _systemctl("restart", UNIT)
+                    _systemctl("restart", unit)
                 else:
-                    _systemctl("disable", "--now", UNIT)
+                    _systemctl("disable", "--now", unit)
             except RouteError:
                 pass
             raise
     else:
         if old and old.mode == "forwarder":
-            _systemctl("disable", "--now", UNIT)
+            _systemctl("disable", "--now", unit)
         route.save(state_dir)
 
 

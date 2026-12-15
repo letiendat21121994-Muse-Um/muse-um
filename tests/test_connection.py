@@ -16,7 +16,7 @@ import websockets
 
 from tools.muse_client.client import RelayClient, RelayError, require_relay_url
 from tools.muse_client.connection import Route, RouteError
-from tools.muse_client.connection_setup import UNIT, install_service, probe, select_route, verify_service
+from tools.muse_client.connection_setup import forwarder_unit, install_service, probe, select_route, verify_service
 from tools.muse_client.forwarder import Forwarder, _copy
 
 
@@ -139,6 +139,23 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                             writer.close()
                             await writer.wait_closed()
 
+    @unittest.skipUnless(os.name == "posix", "needs Linux service paths")
+    async def test_forwarder_profiles_keep_distinct_units(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            profiles = [root / "first", root / "second"]
+            units = [forwarder_unit(state) for state in profiles]
+            self.assertNotEqual(*units)
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}), patch(
+                    "tools.muse_client.connection_setup.subprocess.run") as run:
+                for state in profiles:
+                    install_service(state)
+            for unit, state in zip(units, profiles):
+                file = root / "systemd" / "user" / unit
+                self.assertIn(f'--state-dir "{state}" serve', file.read_text())
+                self.assertIn(["systemctl", "--user", "restart", unit],
+                              [call.args[0] for call in run.call_args_list])
+
     @unittest.skipUnless(os.name == "posix" and shutil.which("openssl"), "needs systemd-style paths and OpenSSL")
     async def test_forwarder_relaunch_uses_same_saved_route(self):
         proxy = await self.proxy()
@@ -166,11 +183,12 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}), patch(
                     "tools.muse_client.connection_setup.subprocess.run") as run:
                 install_service(state)
+            unit_name = forwarder_unit(state)
             self.assertEqual([call.args[0] for call in run.call_args_list], [
                 ["loginctl", "enable-linger"], ["systemctl", "--user", "daemon-reload"],
-                ["systemctl", "--user", "enable", UNIT], ["systemctl", "--user", "restart", UNIT],
+                ["systemctl", "--user", "enable", unit_name], ["systemctl", "--user", "restart", unit_name],
             ])
-            unit = (state / "systemd" / "user" / UNIT).read_text()
+            unit = (state / "systemd" / "user" / unit_name).read_text()
             self.assertIn("WantedBy=default.target", unit)
             self.assertIn("Restart=always", unit)
             cwd = next(line.split("=", 1)[1] for line in unit.splitlines()
