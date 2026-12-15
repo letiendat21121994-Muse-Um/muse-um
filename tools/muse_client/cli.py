@@ -63,7 +63,7 @@ def _fail(message: str, code: int = 1) -> int:
 # Direct-WS fallback (used when the daemon is down; prefer daemon)
 # ---------------------------------------------------------------------
 
-async def _direct_login_client(relay_url: str) -> RelayClient:
+async def _direct_login_client(relay_url: str, *, save: bool = True) -> RelayClient:
     token = load_token()
     if token is None:
         raise RelayError("AUTH_REQUIRED", "no saved account token; run 'pair' or 'login' first")
@@ -90,13 +90,15 @@ async def _direct_login_client(relay_url: str) -> RelayClient:
             await client.room_join(room_id)
         except RelayError:
             pass
-    save_session(session)
+    if save:
+        save_session(session)
     return client
 
 
 async def _direct_room_op(command: str, **fields) -> dict:
     relay_url = require_relay_url()
-    client = await _direct_login_client(relay_url)
+    read_only = bool(fields.get("read_only", False))
+    client = await _direct_login_client(relay_url, save=not read_only)
     try:
         session = load_session() or {}
         room_id = session.get("room_id") or session.get("last_room_id") or _last_room(get_state_dir(), session)
@@ -377,7 +379,7 @@ def cmd_room(args: argparse.Namespace) -> int:
             messages = None
             fallback_reason = None
             daemon_msgs, err_resp = _daemon_room_list(
-                args.limit, args.since_seq, sync=True
+                args.limit, args.since_seq, sync=not args.read_only
             )
             if daemon_msgs is not None:
                 messages = daemon_msgs
@@ -396,7 +398,10 @@ def cmd_room(args: argparse.Namespace) -> int:
                 try:
                     res = asyncio.run(
                         _direct_room_op(
-                            "list", limit=args.limit, since_seq=args.since_seq
+                            "list",
+                            limit=args.limit,
+                            since_seq=args.since_seq,
+                            read_only=args.read_only,
                         )
                     )
                     messages = res.get("messages", [])
@@ -634,6 +639,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--local",
         action="store_true",
         help="read local room-queue.jsonl only without contacting daemon or Relay",
+    )
+    p_list.add_argument(
+        "--read-only",
+        action="store_true",
+        help="fetch live room history without mutating local queue, cursors, or session files",
     )
     p_sync = room_sub.add_parser(
         "sync",

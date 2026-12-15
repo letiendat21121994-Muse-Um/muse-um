@@ -87,7 +87,7 @@ scan_once() {
     fi
 
     if [ "$DRY_RUN" -eq 1 ] && [ -n "${MUSE_UM_RELAY_URL:-}" ] && [ -f "$TOKEN_FILE" ]; then
-        LIVE_IDS_JSON="$(cd "$REPO_DIR" && "$CLIENT_PY" -m tools.muse_client room list --limit 1000 2>/dev/null | jq -s -c --arg self "$SELF" \
+        LIVE_IDS_JSON="$(cd "$REPO_DIR" && "$CLIENT_PY" -m tools.muse_client room list --read-only --limit 1000 2>/dev/null | jq -s -c --arg self "$SELF" \
             '[.[] | select((.message.author_account_id // .author_account_id // "") != $self)
                   | (.message.id // .id // .message_id // empty)
                   | select(. != "")]' 2>/dev/null || echo '[]')"
