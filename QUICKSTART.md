@@ -65,6 +65,8 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\windows-autostar
 # Chạy thử ngay sau khi đã dừng Relay/Panel chạy thủ công:
 Start-ScheduledTask -TaskName 'Muse-UM Relay'
 Start-ScheduledTask -TaskName 'Muse-UM Panel'
+# Sau khi đã bootstrap hoặc Relay đã tạo file state:
+Start-ScheduledTask -TaskName 'Muse-UM Backup'
 ```
 
 Hai task chạy ở lần **đăng nhập Windows** tiếp theo, không chạy trước logon.
@@ -72,9 +74,13 @@ Task chạy ẩn; không cần giữ cửa sổ PowerShell đang mở.
 Relay sẽ được Task Scheduler thử lại nếu Tailscale chưa sẵn sàng; Panel tự
 reconnect. Kiểm tra `<MUSE_UM_RELAY_URL>/health` trả 200 và
 `panel_online: true`; khi cần xem `windows-relay.log` / `windows-panel.log`.
-Dừng hoặc gỡ hai task trong Task Scheduler nếu không muốn chạy nữa.
+Dừng hoặc gỡ các task trong Task Scheduler nếu không muốn chạy nữa.
 Chỉ cho phép các IP Tailscale đã duyệt qua firewall, không bind mọi
 interface và **không forward port 8000 ra Internet**.
+
+Task `Muse-UM Backup` chạy lúc 03:00 giờ Windows và khi đăng nhập, giữ
+14 ngày có bản sao lưu đã kiểm chứng. Xem [sao lưu và khôi phục host](docs/host-backup-restore.md)
+để kiểm tra task và diễn tập khôi phục mà không chạm Relay đang chạy.
 
 ## 1. Chạy demo
 
