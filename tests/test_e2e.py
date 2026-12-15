@@ -1186,7 +1186,9 @@ import os
 import sys
 from pathlib import Path
 from tools.muse_client import ipc, winservice
+from tools.muse_client.client import RelayError
 from tools.muse_client.daemon import Daemon, _last_room
+from tools.muse_client.state import read_queue
 
 state = Path(sys.argv[1])
 other = state.parent / "other-state-ipc"
@@ -1264,6 +1266,33 @@ async def startup_status():
 
 checks["legacy_status"] = asyncio.run(startup_status())
 checks["framing"] = asyncio.run(framing())
+
+async def rollback_buffer():
+    rollback_state = state / "rollback-buffer"
+    rollback_state.mkdir()
+    daemon = Daemon("http://127.0.0.1:1", rollback_state)
+    daemon.account_id = "receiver"
+    daemon._room_cursors = {"receiver": {"room": 16}}
+
+    def message(seq, msg_id):
+        return {"seq": seq, "id": msg_id, "author_account_id": "sender"}
+
+    daemon._on_room_message({"room_id": "room", "message": message(8, "rolled-back")})
+    daemon.login_attempts += 1
+    daemon._on_room_message({"room_id": "room", "message": message(7, "new-live")})
+
+    class RestoredRelay:
+        async def room_list(self, room_id, *, limit, since_seq):
+            if since_seq > 12:
+                raise RelayError("BAD_MESSAGE", "invalid cursor or limit")
+            return {"first_seq": 9, "last_seq": 12, "next_seq": 12,
+                    "messages": [message(seq, str(seq)) for seq in range(9, 13)]}
+
+    daemon.client = RestoredRelay()
+    await daemon._sync_room("room")
+    return [m["id"] for m in read_queue(rollback_state)] == ["new-live", "9", "10", "11", "12"]
+
+checks["rollback_buffer"] = asyncio.run(rollback_buffer())
 print(json.dumps(checks))
 ''', str(ipc_state)],
             cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15)
@@ -1279,6 +1308,8 @@ print(json.dumps(checks))
         step("winservice imports on Linux without pywin32", checks.get("service_import", False), detail)
         step("IPC newline framing: no half-close, large request, invalid/empty JSON, cleanup",
              checks.get("framing", False), detail)
+        step("Relay rollback discards stale buffered pushes but keeps new connection pushes",
+             checks.get("rollback_buffer", False), detail)
 
         # --- 14. /health again at the end -----------------------------------
         code_http, health = http_json("GET", "/health")

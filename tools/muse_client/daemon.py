@@ -107,7 +107,7 @@ class Daemon:
         self._room_cursors = _read_dict(self.state_dir / ROOM_CURSOR_FILE)
         self._queued_ids = {msg.get("id") for msg in read_queue(self.state_dir)
                             if isinstance(msg, dict)}
-        self._live_messages: dict[str, dict[int, dict]] = {}
+        self._live_messages: dict[str, dict[int, tuple[int, dict]]] = {}
         self._sync_lock = asyncio.Lock()
         self._stop = asyncio.Event()
         self._sock_server = None
@@ -147,7 +147,9 @@ class Daemon:
         message = push.get("message")
         if (isinstance(room_id, str) and isinstance(message, dict)
                 and type(message.get("seq")) is int):
-            self._live_messages.setdefault(room_id, {})[message["seq"]] = message
+            self._live_messages.setdefault(room_id, {})[message["seq"]] = (
+                self.login_attempts, message
+            )
 
     def _schedule_room_sync(self, room_id: str) -> None:
         self._live_messages.setdefault(room_id, {})
@@ -174,6 +176,9 @@ class Daemon:
                         raise
                     print("[daemon] Relay room sequence moved backward; replaying retained history",
                           flush=True)
+                    for seq, (attempt, _) in tuple(live.items()):
+                        if attempt != self.login_attempts:
+                            del live[seq]
                     save_room_cursors(
                         {**self._room_cursors, self.account_id: {**cursors, room_id: 0}},
                         self.state_dir,
@@ -186,7 +191,7 @@ class Daemon:
                 if missing > sum(since < seq < page["first_seq"] for seq in live):
                     print(f"[daemon] room history no longer retains seq "
                           f"{since + 1}–{page['first_seq'] - 1}", flush=True)
-                messages = {seq: msg for seq, msg in live.items() if seq <= next_seq}
+                messages = {seq: msg for seq, (_, msg) in live.items() if seq <= next_seq}
                 messages.update((msg["seq"], msg) for msg in page["messages"])
                 for _, message in sorted(messages.items()):
                     message_id = message["id"]
