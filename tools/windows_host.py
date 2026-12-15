@@ -102,6 +102,10 @@ class HostConfig:
             raise PreflightError("Cannot read windows-host.json; check file permissions.") from None
         if not isinstance(data, dict):
             raise PreflightError("windows-host.json must contain a JSON object.")
+        normalized = {name.upper(): value for name, value in data.items()}
+        if len(normalized) != len(data):
+            raise PreflightError("windows-host.json contains duplicate setting names with different casing.")
+        data = normalized
         try:
             address = ipaddress.IPv4Address(data.get("RELAY_HOST"))
             if str(address) != data["RELAY_HOST"] or address not in TAILSCALE_IPV4:

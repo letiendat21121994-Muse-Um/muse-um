@@ -10,10 +10,13 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-from relay import host_status
+from relay import host_backup, host_status, storage
+from relay.config import load_config
+from relay.main import RelayState
 from tools import windows_host as host
 
 
@@ -60,6 +63,31 @@ class HostTest(unittest.TestCase):
             host.HostConfig.read(self.repo)
         self.config["RELAY_HOST"] = "0.0.0.0"
         with self.assertRaisesRegex(host.PreflightError, "Tailscale IPv4"):
+            self.read()
+
+    def test_backup_copies_live_state_with_mixed_case_path(self):
+        self.config["Relay_State_File"] = "live state.json"
+        live = self.repo / self.config["Relay_State_File"]
+        fallback = self.repo / "fallback state.json"
+        room = {"name": "Test room", "members": set(),
+                "messages": [{"id": "first", "seq": 1}], "last_seq": 1,
+                "acks": {}, "idempotency": {}}
+        for path in (live, fallback):
+            storage.save(path, {}, {"room": room}, [])
+        root = host_backup.private_root(self.repo / "backups", create=True)
+        day = date.today()
+        with patch.dict(os.environ, RELAY_STATE_FILE=str(fallback)), patch.object(host_backup, "REPO", self.repo):
+            relay = RelayState(load_config(self.read().env))
+            relay.append_message("room", {"id": "second"})
+            host_backup.create_snapshot(root, self.repo / host_backup.CONFIG, day)
+        saved = root / host_backup.snapshot_name(day) / host_backup.STATE
+        _, rooms, _ = storage.load(saved, 500)
+        self.assertEqual(rooms["room"]["last_seq"], 2)
+        self.assertEqual(saved.read_bytes(), live.read_bytes())
+
+    def test_rejects_differently_cased_duplicates(self):
+        self.config.update(RELAY_STATE_FILE="live.json", Relay_State_File="other.json")
+        with self.assertRaisesRegex(host.PreflightError, "duplicate setting names"):
             self.read()
 
     def test_loopback_url_and_wrong_port_fail_before_panel_starts(self):
