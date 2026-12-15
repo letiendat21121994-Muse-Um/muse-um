@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Register', 'Relay', 'Panel')]
+    [ValidateSet('Register', 'Relay', 'Panel', 'Backup')]
     [string]$Mode = 'Register'
 )
 
@@ -8,6 +8,13 @@ $Repo = $PSScriptRoot
 $Python = Join-Path $Repo '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
     throw 'Create the Windows .venv and install requirements first (see QUICKSTART.md).'
+}
+
+if ($Mode -eq 'Backup') {
+    Set-Location -LiteralPath $Repo
+    $ErrorActionPreference = 'Continue'
+    & $Python -m relay.host_backup create
+    exit $LASTEXITCODE
 }
 
 $Config = Get-Content -LiteralPath (Join-Path $Repo 'windows-host.json') -Encoding UTF8 -Raw | ConvertFrom-Json
@@ -38,7 +45,15 @@ if ($Mode -eq 'Register') {
         Register-ScheduledTask -TaskName "Muse-UM $Component" -Action $Action -Trigger $Trigger `
             -Principal $Principal -Settings $Settings -Force | Out-Null
     }
-    Write-Output 'Registered Muse-UM Relay and Muse-UM Panel for the next logon.'
+    $DailyTrigger = New-ScheduledTaskTrigger -Daily -At '03:00'
+    $BackupAction = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') `
+        -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}" -Mode Backup' -f $PSCommandPath) `
+        -WorkingDirectory $Repo
+    $BackupSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName 'Muse-UM Backup' -Action $BackupAction -Trigger @($Trigger, $DailyTrigger) `
+        -Principal $Principal -Settings $BackupSettings -Force | Out-Null
+    Write-Output 'Registered Muse-UM Relay, Muse-UM Panel and daily Muse-UM Backup.'
     exit 0
 }
 

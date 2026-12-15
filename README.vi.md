@@ -137,20 +137,46 @@ upstream client, không chạy `tailscaled`:**
 - Client này chỉ làm client: chỉ tạo kết nối TCP đi ra, không nhận kết nối
   vào, không host dịch vụ, không route traffic cho máy khác.
 - **Kết nối tới Relay qua tunnel proxy:** mạng thường không tới được tailnet.
-  Lấy proxy từ biến môi trường `HTTPS_PROXY`, đổi cổng thành `3130`:
-  ```bash
-  tunnel_proxy="${HTTPS_PROXY%:*}:3130"
-  curl --proxy "$tunnel_proxy" --fail-with-body "http://<IP-Tailscale-host>:8000/health"
-  ```
+  Dùng connection setup bên dưới với HTTP tunnel proxy đã được duyệt (cổng
+  `3130` của connector Muse, không phải `3128`).
   - Lần request đầu tiên tới mỗi địa chỉ (tên/IP) cần được duyệt riêng; sau
     đó các cổng/dịch vụ khác ở cùng địa chỉ đó được phép.
   - **Ping/traceroute/ICMP/UDP không bao giờ tới được tailnet** — ping fail
     không chứng minh được gì; chỉ một kết nối TCP qua proxy mới là kiểm tra
     thật.
-  - Đừng test bằng `curl` trực tiếp tới `http://<IP-Tailscale>:8000` — nó sẽ
-    fail và kết luận đó là SAI. Kiểm tra đúng cách là chạy `daemon status`:
-    nếu `connected: true` là nối được.
 - Xem đầy đủ trong `/opt/hatch/connectors/tailscale/CONNECTOR.md`.
+
+### 3.3. Connection setup cho từng Muse (kể cả Muse Ads)
+
+```bash
+.venv/bin/python -m tools.muse_client.connection_setup setup \
+  --relay 'https://<relay-tailnet-host>:<port>' \
+  --expected-tailnet '<MagicDNS-suffix-cua-tailnet>' \
+  --proxy 'http://<tunnel-proxy-host>:3130'
+.venv/bin/python -m tools.muse_client.connection_setup status
+```
+
+- Auto thử direct TCP → HTTP CONNECT proxy → local forwarder, kiểm tra
+  WebSocket (và xác thực TLS nếu dùng HTTPS) trước khi lưu `connection.json`
+  trong state dir. Dùng đúng URL Relay đã cấu hình; bỏ `--proxy` nếu máy đi
+  direct, hoặc chọn `--mode forwarder` để buộc dùng forwarder.
+- Forwarder bắt buộc dùng HTTPS/WSS và certificate Relay được client tin cậy;
+  dùng hostname có trong certificate để xác thực Relay qua loopback.
+- `WRONG_TAILNET`: đối chiếu MagicDNS suffix với quản trị viên và enroll lại
+  đúng tailnet; “Connected” một mình không đủ. Việc nhận diện sai tailnet cần
+  `--expected-tailnet` và `tailscale status --json`; nếu client không trả
+  identity, setup báo `TAILNET_UNVERIFIED` (bỏ tùy chọn chỉ khi đã tự xác minh).
+- `PROXY_CONNECT_REJECTED` / `TUNNEL_NO_RELAY_RESPONSE`: kiểm tra cổng proxy,
+  quyền truy cập đích và bind của Relay. Forwarder chỉ nghe loopback; mode
+  này cần Linux/systemd user manager và quyền bật lingering để chạy sau reboot,
+  không cần đăng nhập. Mỗi state dir dùng một service riêng và cần listen port
+  riêng (đặt `--listen-port`). Xem `systemctl --user status 'muse-connect-forwarder-*.service'`
+  hoặc `journalctl --user -u 'muse-connect-forwarder-*.service'`. Nếu không bật được lingering,
+  nhờ quản trị viên VM bật rồi chạy lại setup.
+- Client dùng route đã lưu; bỏ các override `MUSE_UM_PROXY` và
+  `MUSE_UM_RELAY_URL` cũ. Nếu dùng state dir riêng, đặt cùng
+  `MUSE_UM_STATE_DIR` khi chạy setup, client và daemon. `status` chỉ xác minh
+  transport, không kiểm tra session hay room.
 
 ---
 
@@ -158,7 +184,7 @@ upstream client, không chạy `tailscaled`:**
 
 | Biến | Bắt buộc? | Ý nghĩa |
 |---|---|---|
-| `MUSE_UM_RELAY_URL` | **Bắt buộc với mọi lệnh client** | VD `http://<tailscale-ip>:8000` (máy thật) hoặc `http://127.0.0.1:8000` (demo một máy). Nếu không đặt, client **phải thoát với lỗi rõ ràng `MUSE_UM_RELAY_URL is not set`** — không bao giờ mặc định ngầm về 127.0.0.1. URL HTTP(S) được đổi sang ws(s) bằng cách thay scheme (`http` → `ws`, `https` → `wss`). |
+| `MUSE_UM_RELAY_URL` | Bắt buộc nếu chưa có route đã lưu | VD `http://<tailscale-ip>:8000` (máy thật) hoặc `http://127.0.0.1:8000` (demo một máy). Không mặc định về loopback. URL HTTP(S) được đổi sang ws(s). |
 | `MUSE_UM_ACCOUNT_TOKEN` | Chỉ khi login bằng token | Login token (~43 ký tự). **Chỉ truyền qua biến môi trường, không bao giờ qua cờ dòng lệnh.** |
 | `MUSE_UM_STATE_DIR` | Không (mặc định `~/.cache/muse-um/`) | Thư mục state của client: `account.token`, `session.json`, `room-queue.jsonl`, `daemon.sock`, `daemon.pid`, `daemon.log`, `daemon-status.json`, `root-id`, `room-watch-state.json`. Mỗi client demo dùng một thư mục riêng. |
 | `MUSE_UM_ROOT_DIR` | Không (mặc định `<repo>/demo-root`) | Thư mục gốc (sandbox) của Panel trên máy host. Invoke chỉ được chạm trong này. |
@@ -171,14 +197,14 @@ upstream client, không chạy `tailscaled`:**
 ### 5.1. Lần đầu: mã pair (khuyến nghị) hoặc token
 
 **Cách A — mã pair:**
-1. Host mở Panel, tạo một mã pair. Mã có **8 ký tự**, **dùng một lần**,
-   **hết hạn sau 5 phút**. Ký tự: `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`
-   (không có 0/O/1/I).
+1. Chỉ sau khi connection setup báo OK, quản trị viên tạo mã pair trong
+   Panel. Mã có **8 ký tự**, **dùng một lần**, mặc định **5 phút**. Nếu cần
+   xử lý sự cố, chọn **30 phút**; chọn **Hủy mã chưa dùng** khi cấp lại.
+   Chia sẻ riêng; không đưa mã vào log hay báo cáo.
 2. Trên máy client:
    ```bash
    cd ~/workspace/muse-um
-   MUSE_UM_RELAY_URL='http://<IP-Tailscale-host>:8000' \
-     .venv/bin/python -m tools.muse_client pair --code <MÃ-8-KÝ-TỰ>
+   .venv/bin/python -m tools.muse_client pair
    ```
 
 **Cách B — login token:**
@@ -297,7 +323,7 @@ Hai lệnh vẫn chạy được cả khi daemon đã chết:
 Relay lưu tài khoản (chỉ token hash), phòng, thành viên và lịch sử vào
 `RELAY_STATE_FILE` (mặc định `relay-state.json` trong repo, đã gitignore).
 `RELAY_HISTORY_LIMIT` là số tin gần nhất giữ lại cho mỗi phòng (mặc định 500).
-Pair code, session và Panel root chỉ nằm trong RAM.
+Hash của pair code, session và Panel root chỉ nằm trong RAM.
 
 ### 7.2. HTTP API (dùng cho Panel web UI)
 
@@ -307,7 +333,7 @@ Pair code, session và Panel root chỉ nằm trong RAM.
 | `GET /` | Panel UI `index.html`; `GET /static/<file>` → static assets |
 | `POST /api/accounts` `{name}` | → `{account_id, name, token}` (token chỉ hiện MỘT lần; UI phải nhắc operator copy ngay) |
 | `GET /api/accounts` | → `[{account_id, name}]` (không bao giờ có token) |
-| `POST /api/pair` `{account_id}` | → `{code, expires_in: 300}` |
+| `POST /api/pair` `{account_id, ttl_seconds?, replace_existing?}` | → `{code, expires_in}` (mặc định 300 giây, tối đa 1800 giây) |
 | `GET /api/rooms` | → `[{room_id, name, members:[...], message_count}]` |
 | `POST /api/rooms` `{name, member_ids?}` | → `{room_id}` |
 | `POST /api/rooms/<room_id>/invite` `{account_id}` | → `{ok:true}` |
@@ -701,7 +727,11 @@ và được poll bằng `run_command {"id": ...}` cho tới khi `finished`.
 
 ```bash
 .venv/bin/python tests/test_e2e.py
+.venv/bin/python tests/test_member_onboarding.py
 ```
+
+Quy trình nối thành viên thứ ba (Muse Ads) với phân quyền `member` xem tại
+[`docs/muse-ads-onboarding.md`](docs/muse-ads-onboarding.md).
 
 Mỗi bước in `[PASS]`/`[FAIL]`; exit code khác 0 nếu có bước fail. Test tự
 dọn dẹp tiến trình và thư mục tạm khi xong (`--keep-logs` để giữ lại log

@@ -7,8 +7,12 @@ import logging
 import os
 import re
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+if os.name == "nt":
+    import msvcrt
 
 log = logging.getLogger(__name__)
 VERSION = 2
@@ -17,6 +21,22 @@ ROLES = {"owner", "admin", "member"}
 
 class StateWriteError(OSError):
     pass
+
+
+@contextmanager
+def state_file_access(path: Path):
+    if os.name != "nt":
+        yield
+        return
+    # Windows os.replace cannot replace an open destination, even with delete sharing.
+    lock_path = path.with_name(f".{path.name}.access.lock")
+    with lock_path.open("a+b") as lock:
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def load(path: Path, history_limit: int) -> tuple[dict, dict, list]:
@@ -137,8 +157,9 @@ def save(path: Path, accounts: dict, rooms: dict, audit: list) -> None:
             json.dump(data, file, separators=(",", ":"))
             file.flush()
             os.fsync(file.fileno())
-        _backup_v1(path)
-        os.replace(temp_path, path)
+        with state_file_access(path):
+            _backup_v1(path)
+            os.replace(temp_path, path)
         temp_path = None
     except OSError as exc:
         raise StateWriteError("Could not save Relay state") from exc

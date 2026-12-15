@@ -5,7 +5,6 @@ import asyncio
 import sys
 import threading
 
-from .client import require_relay_url
 from .daemon import Daemon
 from .state import get_state_dir
 
@@ -35,7 +34,7 @@ def _service_class():
             self.loop = asyncio.ProactorEventLoop()
             asyncio.set_event_loop(self.loop)
             try:
-                self.daemon = Daemon(require_relay_url(), get_state_dir())
+                self.daemon = Daemon(state_dir=get_state_dir())
                 if self.stopping.is_set():
                     self.daemon._stop.set()
                 self.loop.run_until_complete(self.daemon.run())
