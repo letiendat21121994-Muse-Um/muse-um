@@ -237,6 +237,30 @@ class OfflineIncidents(DiagnoseCase):
         report = self.run_diag("http://100.101.102.103:8000")
         self.assert_first_failure(report, "proxy", "403", "allowlist")
 
+    def test_proxy_credentials_sent_and_not_printed(self):
+        seen = []
+
+        def auth_proxy(conn):
+            seen.append(read_head(conn))
+            conn.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+            conn.close()
+        proxy = self.server(auth_proxy)
+        os.environ["MUSE_UM_PROXY"] = f"http://user:s3cret-pw@127.0.0.1:{proxy.port}"
+        report = self.run_diag("http://[fd7a:115c:a1e0::1]:8000")
+        self.assertIn(b"CONNECT [fd7a:115c:a1e0::1]:8000 ", seen[0])
+        self.assertIn(b"Proxy-Authorization: Basic ", seen[0])
+        self.assert_first_failure(report, "proxy", "407")
+        self.assertNotIn("s3cret-pw", diagnose.render(report))
+
+    def test_invalid_urls_do_not_leak(self):
+        os.environ["MUSE_UM_PROXY"] = "http://user:s3cret-pw@127.0.0.1:notaport"
+        report = self.run_diag("http://100.101.102.103:8000")
+        self.assert_first_failure(report, "proxy", "invalid proxy URL")
+        self.assertNotIn("s3cret-pw", diagnose.render(report))
+        report = self.run_diag("ftp://100.101.102.103:8000")
+        self.assert_first_failure(report, "config", "invalid MUSE_UM_RELAY_URL")
+        self.assertNotIn("100.101.102.103", diagnose.render(report))
+
     def test_forwarder_upstream_broken_empty_reply(self):
         forwarder = self.server(close_now)
         report = self.run_diag(f"http://127.0.0.1:{forwarder.port}")
@@ -447,6 +471,12 @@ class RelayIncidents(DiagnoseCase):
     def test_https_to_plain_relay(self):
         report = self.run_diag(f"https://127.0.0.1:{self.port}")
         self.assert_first_failure(report, "tls", "plain HTTP", "http://")
+
+    def test_https_to_plain_relay_via_proxy(self):
+        proxy = self.server(connect_forwarder)
+        os.environ["MUSE_UM_PROXY"] = f"http://127.0.0.1:{proxy.port}"
+        report = self.run_diag(f"https://127.0.0.1:{self.port}")
+        self.assert_first_failure(report, "tls", "plain HTTP")
 
     def test_not_paired(self):
         self.ensure_panel(True)
