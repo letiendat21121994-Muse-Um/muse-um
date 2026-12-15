@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -32,7 +32,10 @@ const env = {
 };
 const app = spawn(process.execPath, ["scripts/run.mjs", "start"], { env, stdio: "inherit" });
 app.on("exit", (code) => process.exit(code ?? 1));
-for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => app.kill("SIGTERM"));
+const stopApp = () => process.platform === "win32"
+  ? spawnSync("taskkill", ["/pid", String(app.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true })
+  : app.kill("SIGTERM");
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, stopApp);
 
 let ready = false;
 for (let i = 0; i < 120; i++) {
@@ -44,7 +47,7 @@ for (let i = 0; i < 120; i++) {
 }
 if (!ready) {
   console.error(`\nMeta Video Ads (demo) không khởi động được tại ${url} sau 60 giây.\n`);
-  app.kill("SIGTERM");
+  stopApp();
   process.exit(1);
 }
 console.log(`\nMeta Video Ads (demo) đang chạy tại ${url}\nĐóng cửa sổ này để tắt ứng dụng.\n`);
