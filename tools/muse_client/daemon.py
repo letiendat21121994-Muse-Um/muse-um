@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import ctypes
 import json
 import math
@@ -24,6 +25,11 @@ import sys
 import time
 from pathlib import Path
 from ctypes import wintypes
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 from . import ipc
 from .client import MissingRelayUrlError, RelayClient, RelayError, require_relay_url
@@ -527,64 +533,87 @@ async def fetch_room_list_pages(
     return messages
 
 
+@contextmanager
+def _room_sync_lock(state_dir: Path):
+    """Serialize direct room-sync processes sharing one state_dir."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / "room-sync.lock"
+    with lock_path.open("a+b") as fh:
+        if sys.platform == "win32":
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 async def sync_room_direct(
     client: RelayClient, account_id: str, room_id: str, state_dir: Path
 ) -> dict:
     """Catch up room-queue.jsonl and room-cursors.json without a running daemon."""
-    room_cursors = _read_dict(state_dir / ROOM_CURSOR_FILE)
-    cursors = room_cursors.setdefault(account_id, {})
-    queued_ids = {
-        msg.get("id") for msg in read_queue(state_dir) if isinstance(msg, dict)
-    }
-    since = cursors.get(room_id, 0)
-    if type(since) is not int or since < 0:
-        since = 0
-    target = None
-    synced = 0
-    while target is None or since < target:
-        try:
-            page = await client.room_list(
-                room_id, limit=ROOM_SYNC_PAGE_SIZE, since_seq=since
-            )
-        except RelayError as exc:
-            if exc.code != "BAD_MESSAGE" or target is not None or since == 0:
-                raise
-            page = await client.room_list(
-                room_id, limit=ROOM_SYNC_PAGE_SIZE, since_seq=0
-            )
-            if page["last_seq"] >= since:
-                raise
-            save_room_cursors(
-                {**room_cursors, account_id: {**cursors, room_id: 0}},
-                state_dir,
-            )
-            cursors[room_id] = since = 0
-        if target is None:
-            target = page["last_seq"]
-        next_seq = page["next_seq"]
-        for message in sorted(page["messages"], key=lambda m: m["seq"]):
-            message_id = message["id"]
-            if (
-                message.get("author_account_id") != account_id
-                and message_id not in queued_ids
-            ):
-                append_queue(message, state_dir)
-                queued_ids.add(message_id)
-                synced += 1
-        if next_seq != since:
-            save_room_cursors(
-                {**room_cursors, account_id: {**cursors, room_id: next_seq}},
-                state_dir,
-            )
-        if next_seq == since:
-            break
-        cursors[room_id] = since = next_seq
-    return {
-        "room_id": room_id,
-        "cursor": since,
-        "last_seq": target if target is not None else since,
-        "synced": synced,
-    }
+    with _room_sync_lock(state_dir):
+        room_cursors = _read_dict(state_dir / ROOM_CURSOR_FILE)
+        cursors = room_cursors.setdefault(account_id, {})
+        queued_ids = {
+            msg.get("id") for msg in read_queue(state_dir) if isinstance(msg, dict)
+        }
+        since = cursors.get(room_id, 0)
+        if type(since) is not int or since < 0:
+            since = 0
+        target = None
+        synced = 0
+        while target is None or since < target:
+            try:
+                page = await client.room_list(
+                    room_id, limit=ROOM_SYNC_PAGE_SIZE, since_seq=since
+                )
+            except RelayError as exc:
+                if exc.code != "BAD_MESSAGE" or target is not None or since == 0:
+                    raise
+                page = await client.room_list(
+                    room_id, limit=ROOM_SYNC_PAGE_SIZE, since_seq=0
+                )
+                if page["last_seq"] >= since:
+                    raise
+                save_room_cursors(
+                    {**room_cursors, account_id: {**cursors, room_id: 0}},
+                    state_dir,
+                )
+                cursors[room_id] = since = 0
+            if target is None:
+                target = page["last_seq"]
+            next_seq = page["next_seq"]
+            for message in sorted(page["messages"], key=lambda m: m["seq"]):
+                message_id = message["id"]
+                if (
+                    message.get("author_account_id") != account_id
+                    and message_id not in queued_ids
+                ):
+                    append_queue(message, state_dir)
+                    queued_ids.add(message_id)
+                    synced += 1
+            if next_seq != since:
+                save_room_cursors(
+                    {**room_cursors, account_id: {**cursors, room_id: next_seq}},
+                    state_dir,
+                )
+            if next_seq == since:
+                break
+            cursors[room_id] = since = next_seq
+        return {
+            "room_id": room_id,
+            "cursor": since,
+            "last_seq": target if target is not None else since,
+            "synced": synced,
+        }
 
 
 def run_daemon(relay_url: str, state_dir: Path | None = None) -> None:
