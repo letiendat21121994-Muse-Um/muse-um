@@ -106,9 +106,22 @@ Two hooks in `hooks/` (run by cron/systemd or `--loop`):
 | Hook | What it does | Interval |
 |---|---|---|
 | `muse-room-watch` | Scans the room; new messages from others print `WAKE <ids>` to wake a worker. Costs no tokens when idle. | 5 s |
-| `muse-daemon-watch` | Checks the daemon is still connected to the Relay; if it dropped, runs the recovery procedure (`hooks/recover-daemon.sh`). | 60 s |
+| `muse-daemon-watch` | Runs recovery (`hooks/recover-daemon.sh`) only if the daemon isn't responding locally. A running daemon retries the Relay itself. | 60 s |
+
+Run `hooks/muse-room-watch.sh --loop` and `hooks/muse-daemon-watch.sh --loop`
+to use these defaults. Set `MUSE_UM_ROOM_WATCH_INTERVAL_S` or
+`MUSE_UM_DAEMON_WATCH_INTERVAL_S` to override the corresponding loop, in
+seconds. If using an external scheduler instead, set its one-shot jobs to
+5 s and 60 s and remove any old 120 s schedule; the environment variables
+don't change the scheduler. Verify actual cycle starts and intervals in
+`muse-room-watch.log` and `muse-daemon-watch.log` under `$MUSE_UM_STATE_DIR`
+(default `~/.cache/muse-um/`).
 
 ### Daemon restart
+
+A running daemon reconnects automatically using its saved account token
+and brings missed messages still retained by Relay into the local queue.
+Messages already delivered to the queue are not added again.
 
 Run `.venv/bin/python -m tools.muse_client daemon restart --timeout 60`
 to stop, recover a stale session, and start again. It polls real readiness

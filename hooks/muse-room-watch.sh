@@ -18,10 +18,11 @@
 #   - Không có   -> im lặng, exit 0.
 #   - Nếu file hooks.disabled tồn tại (đang khôi phục daemon) -> im lặng, exit 0.
 #
-# Yêu cầu: jq.
+# Yêu cầu: jq, Python.
 
 set -u
 
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATE_DIR="${MUSE_UM_STATE_DIR:-$HOME/.cache/muse-um}"
 QUEUE_FILE="$STATE_DIR/room-queue.jsonl"
 STATE_FILE="$STATE_DIR/room-watch-state.json"
@@ -44,6 +45,9 @@ if ! command -v jq >/dev/null 2>&1; then
     echo "muse-room-watch: jq is required but not found" >&2
     exit 2
 fi
+
+source "$REPO_DIR/hooks/watch-cycle.sh"
+watch_init MUSE_UM_ROOM_WATCH_INTERVAL_S muse-room-watch 5 || exit $?
 
 scan_once() {
     # Hook đang bị tắt trong lúc khôi phục daemon -> không làm gì.
@@ -77,6 +81,11 @@ scan_once() {
     if [ -f "$STATE_FILE" ]; then
         SEEN_JSON="$(jq -c 'if type == "array" then . else [] end' "$STATE_FILE" 2>/dev/null || echo '[]')"
     fi
+
+    # Queue là append-only: bỏ phần trước ID cuối đã quét, kể cả các ID đã rớt khỏi cửa sổ 200.
+    IDS_JSON="$(jq -c --argjson seen "$SEEN_JSON" '
+        (index($seen[-1])) as $last | if $last == null then . else .[($last + 1):] end
+    ' <<< "$IDS_JSON")"
 
     # ID mới = ID trong queue mà state chưa có, giữ nguyên thứ tự thời gian.
     NEW_JSON="$(jq -n -c --argjson seen "$SEEN_JSON" --argjson ids "$IDS_JSON" \
@@ -132,11 +141,4 @@ scan_once() {
     return 0
 }
 
-if [ "$LOOP" -eq 1 ]; then
-    while true; do
-        scan_once
-        sleep 5
-    done
-else
-    scan_once
-fi
+watch_run scan_once

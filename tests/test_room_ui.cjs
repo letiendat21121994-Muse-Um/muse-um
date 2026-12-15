@@ -82,3 +82,43 @@ test("room search does not acknowledge history and a Relay outage makes presence
   await vm.runInContext("pollConnections()", context);
   assert.equal(get("relay-alert").textContent, "");
 });
+
+test("pair form clears a failed issue error on success and can invalidate unused codes", async () => {
+  const nodes = new Map();
+  const button = {};
+  const calls = [];
+  const context = vm.createContext({
+    AbortSignal,
+    document: {
+      getElementById(id) {
+        if (!nodes.has(id)) nodes.set(id, {querySelector: () => button});
+        return nodes.get(id);
+      }
+    },
+    FormData: class {
+      constructor(form) { return Object.entries(form.values); }
+    },
+    async fetch(path, options) {
+      if (path === "/api/session") return new Promise(() => {});
+      assert.equal(path, "/api/pair");
+      calls.push(JSON.parse(options.body));
+      if (calls.at(-1).ttl_seconds > 1800) return {ok: false, status: 400};
+      return {ok: true, json: async () => ({expires_in: calls.at(-1).ttl_seconds})};
+    }
+  });
+  vm.runInContext(fs.readFileSync(require.resolve("../app/static/app.js"), "utf8"), context);
+  const form = nodes.get("pair");
+  form.values = {account_id: "account", ttl_seconds: "1860"};
+  form.onsubmit({preventDefault() {}, currentTarget: form});
+  await new Promise(setImmediate);
+  assert.equal(nodes.get("status").textContent, "Không thực hiện được thao tác.");
+  for (const ttl of [300, 1800]) {
+    form.values = {account_id: "account", ttl_seconds: String(ttl)};
+    if (ttl === 1800) form.values.replace_existing = "on";
+    form.onsubmit({preventDefault() {}, currentTarget: form});
+    await new Promise(setImmediate);
+    assert.deepEqual(calls.at(-1), {account_id: "account", ttl_seconds: ttl, replace_existing: ttl === 1800});
+    assert.equal(nodes.get("status").textContent, "");
+    assert.match(nodes.get("one-time").textContent, new RegExp("hết hạn sau " + ttl / 60 + " phút"));
+  }
+});

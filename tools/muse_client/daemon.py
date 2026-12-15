@@ -3,8 +3,7 @@
 - Holds one WebSocket connection to the Relay.
 - On start, auto-logs in with the saved encrypted token
   (``via_account_login: true``) and re-joins the saved room.
-- Appends every incoming ``room_message`` NOT authored by self to
-  ``room-queue.jsonl``.
+- Syncs missed and live messages NOT authored by self to ``room-queue.jsonl``.
 - Serves the CLI over a local Unix socket or Windows named pipe:
   JSON ``{command, ...}`` -> ``{ok, ...}`` / ``{ok:false, error}``.
 - Writes ``daemon.pid``, ``daemon.log`` (via the spawn parent) and
@@ -32,18 +31,20 @@ from .state import (
     DAEMON_LOG_FILE,
     DAEMON_PID_FILE,
     DAEMON_STATUS_FILE,
-    ROOM_QUEUE_FILE,
+    ROOM_CURSOR_FILE,
     append_queue,
     get_state_dir,
     load_root_id,
     load_session,
     read_queue,
+    save_room_cursors,
     save_session,
     state_path,
 )
 from .token_crypto import load_token
 
 STATUS_WRITE_INTERVAL_S = 10.0
+ROOM_SYNC_PAGE_SIZE = 10
 
 
 def _read_dict(path: Path) -> dict:
@@ -89,9 +90,10 @@ def _repo_root() -> Path:
 # ---------------------------------------------------------------------
 
 class Daemon:
-    def __init__(self, relay_url: str, state_dir: Path | None = None):
-        self.relay_url = relay_url
+    def __init__(self, relay_url: str | None = None, state_dir: Path | None = None):
         self.state_dir = state_dir or get_state_dir()
+        self._relay_url_override = relay_url
+        self.relay_url = relay_url or require_relay_url(self.state_dir)
         self.client: RelayClient | None = None
         self.account_id: str | None = None
         self.account_name: str | None = None
@@ -103,6 +105,11 @@ class Daemon:
         self.last_error: str | None = None
         self.login_attempts = 0
         self._saved_room = _last_room(self.state_dir, _read_dict(self.state_dir / "session.json"))
+        self._room_cursors = _read_dict(self.state_dir / ROOM_CURSOR_FILE)
+        self._queued_ids = {msg.get("id") for msg in read_queue(self.state_dir)
+                            if isinstance(msg, dict)}
+        self._live_messages: dict[str, dict[int, tuple[int, dict]]] = {}
+        self._sync_lock = asyncio.Lock()
         self._stop = asyncio.Event()
         self._sock_server = None
         self._status_task: asyncio.Task | None = None
@@ -126,23 +133,91 @@ class Daemon:
     def write_status(self) -> None:
         path = state_path(DAEMON_STATUS_FILE, self.state_dir)
         tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps({**self.status_dict(), "updated_at": time.time()}, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(tmp, path)
+        try:
+            tmp.write_text(
+                json.dumps({**self.status_dict(), "updated_at": time.time()}, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
+        except OSError:
+            print("[daemon] could not write daemon status", flush=True)
 
     # -- room messages ---------------------------------------------------
     def _on_room_message(self, push: dict) -> None:
-        message = push.get("message") or {}
-        if not isinstance(message, dict):
-            return
-        if self.account_id is not None and message.get(
-            "author_account_id"
-        ) == self.account_id:
-            return  # never store our own messages (§10)
-        append_queue(message, self.state_dir)
-        self.write_status()
+        room_id = push.get("room_id")
+        message = push.get("message")
+        if (isinstance(room_id, str) and isinstance(message, dict)
+                and type(message.get("seq")) is int):
+            self._live_messages.setdefault(room_id, {})[message["seq"]] = (
+                self.login_attempts, message
+            )
+
+    def _schedule_room_sync(self, room_id: str) -> None:
+        self._live_messages.setdefault(room_id, {})
+
+    async def _sync_room(self, room_id: str) -> None:
+        async with self._sync_lock:
+            assert self.client is not None and self.account_id is not None
+            cursors = self._room_cursors.setdefault(self.account_id, {})
+            live = self._live_messages.setdefault(room_id, {})
+            since = cursors.get(room_id, 0)
+            target = None
+            while target is None or since < target:
+                try:
+                    page = await self.client.room_list(
+                        room_id, limit=ROOM_SYNC_PAGE_SIZE, since_seq=since
+                    )
+                except RelayError as exc:
+                    if (exc.code != "BAD_MESSAGE" or exc.message != "invalid cursor or limit"
+                            or target is not None or since <= 0):
+                        raise
+                    # A saved positive cursor and the fixed valid limit leave
+                    # only a lower Relay seq. Commit the reset before fetching.
+                    print("[daemon] Relay room sequence moved backward; replaying retained history",
+                          flush=True)
+                    for seq, (attempt, _) in tuple(live.items()):
+                        if attempt != self.login_attempts:
+                            del live[seq]
+                    save_room_cursors(
+                        {**self._room_cursors, self.account_id: {**cursors, room_id: 0}},
+                        self.state_dir,
+                    )
+                    cursors[room_id] = since = 0
+                    continue
+                if target is None:
+                    target = page["last_seq"]
+                next_seq = page["next_seq"]
+                missing = page["first_seq"] - since - 1
+                if missing > sum(since < seq < page["first_seq"] for seq in live):
+                    print(f"[daemon] room history no longer retains seq "
+                          f"{since + 1}–{page['first_seq'] - 1}", flush=True)
+                messages = {seq: msg for seq, (_, msg) in live.items() if seq <= next_seq}
+                messages.update((msg["seq"], msg) for msg in page["messages"])
+                for _, message in sorted(messages.items()):
+                    message_id = message["id"]
+                    if (message["author_account_id"] != self.account_id
+                            and message_id not in self._queued_ids):
+                        append_queue(message, self.state_dir)
+                        self._queued_ids.add(message_id)
+                if next_seq != since:
+                    save_room_cursors(
+                        {**self._room_cursors, self.account_id: {**cursors, room_id: next_seq}},
+                        self.state_dir,
+                    )
+                for seq in messages.keys() & live.keys():
+                    del live[seq]
+                if next_seq == since:
+                    break
+                cursors[room_id] = since = next_seq
+            if not live:
+                self._live_messages.pop(room_id, None)
+
+    async def _join_room(self, room_id: str) -> None:
+        assert self.client is not None
+        joined = await self.client.room_join(room_id)
+        self.room_id = room_id
+        self.room_joined = True
+        self.members = joined.get("members", []) or []
 
     # -- connection lifecycle --------------------------------------------
     async def _login_and_join(self) -> None:
@@ -155,6 +230,8 @@ class Daemon:
         assert self.client is not None
         result = await self.client.login(token, via_account_login=True, daemon=True)
         self.session_id = result.get("session_id")
+        if self.account_id != result.get("account_id"):
+            self._live_messages.clear()
         self.account_id = result.get("account_id")
         self.account_name = result.get("account_name")
         saved = _read_dict(self.state_dir / "session.json")
@@ -162,9 +239,8 @@ class Daemon:
         self.room_id = saved.get("room_id") or saved.get("last_room_id") or self._saved_room
         if self.room_id:
             try:
-                joined = await self.client.room_join(self.room_id)
-                self.room_joined = True
-                self.members = joined.get("members", []) or []
+                await self._join_room(self.room_id)
+                await self._sync_room(self.room_id)
             except RelayError as exc:
                 if exc.code not in {"NOT_FOUND", "FORBIDDEN"}:
                     raise
@@ -192,6 +268,7 @@ class Daemon:
             self.login_attempts += 1
             retry_delay = delay
             try:
+                self.relay_url = self._relay_url_override or require_relay_url(self.state_dir)
                 self.client = RelayClient(self.relay_url, self.state_dir)
                 self.client.on_room_message = self._on_room_message
                 await self.client.connect()
@@ -205,8 +282,15 @@ class Daemon:
                 next_ping = asyncio.get_running_loop().time() + 30
                 while not self._stop.is_set():
                     await asyncio.sleep(1)
-                    if self.client.ws is None or self.client.ws.close_code is not None:
+                    if self.client.disconnected:
                         break
+                    for room_id in tuple(self._live_messages):
+                        try:
+                            await self._sync_room(room_id)
+                        except RelayError as exc:
+                            if exc.code != "NOT_FOUND" or room_id == self.room_id:
+                                raise
+                            self._live_messages.pop(room_id, None)
                     if asyncio.get_running_loop().time() >= next_ping:
                         await self.client.ping()
                         next_ping = asyncio.get_running_loop().time() + 30
@@ -217,6 +301,8 @@ class Daemon:
                 self.room_joined = False
                 self.last_error = (f"{exc.code}: {exc.message}" if isinstance(exc, RelayError)
                                    else f"{type(exc).__name__}: connection/login failed")
+                if isinstance(exc, MissingRelayUrlError):
+                    self.last_error = str(exc)
                 token = load_token(self.state_dir)
                 if token:
                     self.last_error = self.last_error.replace(token, "[redacted]")
@@ -227,11 +313,11 @@ class Daemon:
                       f"{self.last_error}; retrying in {delay:g}s", flush=True)
                 delay = min(delay * 2, 60.0)
             finally:
+                self.connected = False
+                self.room_joined = False
                 if self.client is not None:
                     await self.client.close()
                     self.client = None
-                self.connected = False
-                self.room_joined = False
                 self.write_status()
             if self._stop.is_set():
                 break
@@ -298,10 +384,8 @@ class Daemon:
                     # join locally too so room post works right after
                     # create without an extra explicit join.
                     try:
-                        joined = await self.client.room_join(room_id)
-                        self.room_id = joined.get("room_id", room_id)
-                        self.room_joined = True
-                        self.members = joined.get("members", []) or []
+                        await self._join_room(room_id)
+                        self._schedule_room_sync(room_id)
                         saved = load_session(self.state_dir) or {}
                         saved.update(
                             {
@@ -318,10 +402,8 @@ class Daemon:
                         pass
                 return {"ok": True, "room_id": room_id}
             if command == "join":
-                res = await self.client.room_join(req["room_id"])
-                self.room_id = res.get("room_id", req["room_id"])
-                self.room_joined = True
-                self.members = res.get("members", []) or []
+                await self._join_room(req["room_id"])
+                self._schedule_room_sync(self.room_id)
                 saved = load_session(self.state_dir) or {}
                 saved.update(
                     {
@@ -383,13 +465,10 @@ class Daemon:
     async def _status_writer(self) -> None:
         while not self._stop.is_set():
             await asyncio.sleep(STATUS_WRITE_INTERVAL_S)
-            try:
-                self.write_status()
-            except OSError:
-                pass
+            self.write_status()
 
 
-def run_daemon(relay_url: str, state_dir: Path | None = None) -> None:
+def run_daemon(relay_url: str | None = None, state_dir: Path | None = None) -> None:
     asyncio.run(Daemon(relay_url, state_dir).run())
 
 
@@ -498,7 +577,7 @@ def daemon_status(state_dir: Path | None = None) -> dict:
 def daemon_start(state_dir: Path | None = None) -> dict:
     """Spawn the background daemon (setsid, nohup-style, own log file)."""
     state_dir = state_dir or get_state_dir()
-    relay_url = require_relay_url()
+    require_relay_url(state_dir)
     if daemon_call({"command": "ping"}, state_dir, timeout=3.0) is not None:
         return {"ok": True, "already_running": True}
     log_path = state_path(DAEMON_LOG_FILE, state_dir)
@@ -511,8 +590,7 @@ def daemon_start(state_dir: Path | None = None) -> dict:
         proc = subprocess.Popen(
             [sys.executable, "-m", "tools.muse_client", "daemon", "_run"],
             cwd=str(_repo_root()),
-            env={**os.environ, "MUSE_UM_RELAY_URL": relay_url,
-                 "MUSE_UM_STATE_DIR": str(state_dir)},
+            env={**os.environ, "MUSE_UM_STATE_DIR": str(state_dir)},
             stdin=subprocess.DEVNULL,
             stdout=log_fh,
             stderr=log_fh,
@@ -550,7 +628,7 @@ def daemon_restart(state_dir: Path | None = None, timeout: float = 60.0) -> dict
     try:
         if not math.isfinite(timeout) or timeout <= 0:
             return result("Restart timeout must be a positive finite number")
-        relay_url = require_relay_url()
+        relay_url = require_relay_url(state_dir)
         live = daemon_call({"command": "status"}, state_dir, timeout=1.0)
         path = state_dir / "session.json"
         saved = load_session(state_dir)

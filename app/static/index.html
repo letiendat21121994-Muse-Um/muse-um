@@ -34,7 +34,10 @@
 <details id="admin" hidden><summary>Quản trị</summary>
   <form id="account"><label>Tên tài khoản <input name="name" required maxlength="100"></label><label>Vai trò
    <select name="role"><option value="member">Thành viên</option><option value="admin" hidden>Quản trị viên</option></select></label><button>Tạo tài khoản</button></form>
-  <form id="pair"><label>Tài khoản <select name="account_id" required></select></label><button>Tạo mã pair</button></form>
+  <form id="pair"><label>Tài khoản <select name="account_id" required></select></label>
+   <label>Thời hạn <select name="ttl_seconds"><option value="300">5 phút</option><option value="1800">30 phút (xử lý sự cố)</option></select></label>
+   <label><input type="checkbox" name="replace_existing"> Hủy mã chưa dùng của tài khoản này</label>
+   <button>Tạo mã pair</button></form>
   <form id="create"><label>Tên phòng <input name="name" required maxlength="100"></label><button>Tạo phòng</button></form>
   <form id="invite"><label>Phòng cần mời <select name="room_id" required></select></label><label>Tài khoản cần mời <select name="account_id" required></select></label><button>Mời thành viên</button></form>
   <form id="revoke"><label>Tài khoản cần thu hồi <select name="account_id" required></select></label><button>Thu hồi quyền đăng nhập</button></form>

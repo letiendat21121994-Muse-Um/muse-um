@@ -11,9 +11,8 @@ written parts interoperate. Do NOT invent other message types or field names.
   Use `websockets.serve(..., max_size=1_048_576)` with a `process_request`
   hook for HTTP. WebSocket frame limit is **1_048_576 bytes (1 MB)** — never
   send a larger frame; large files use 256 KB chunks (see §7).
-- `MUSE_UM_RELAY_URL` (e.g. `http://127.0.0.1:8000` for local demo,
-  `http://<tailscale-ip>:8000` for real use) is **REQUIRED** for every
-  client command. If unset, the client MUST exit with a clear error
+- The client uses `MUSE_UM_RELAY_URL` when set, otherwise the Relay URL
+  from connection setup. If neither is available, report
   `MUSE_UM_RELAY_URL is not set`. Never silently default to 127.0.0.1.
   The HTTP(S) URL is converted to ws(s) by replacing the scheme
   (`http` → `ws`, `https` → `wss`).
@@ -191,7 +190,11 @@ concatenate, verify SHA-256 client-side.
 - `POST /api/accounts` `{name, role?}` → `{account_id, name, token, role}`
   (token shown ONCE; the UI must tell the operator to copy it now).
 - `GET /api/accounts` → `[{account_id, name, role, revoked}]` (never tokens).
-- `POST /api/pair` `{account_id}` → `{code, expires_in: 300}`.
+- `POST /api/pair` `{account_id, ttl_seconds?, replace_existing?}` →
+  `{code, expires_in}`. The default is 300 seconds; administrators may
+  request up to 1800 seconds. Set `replace_existing: true` to invalidate all
+  outstanding codes for that account without revoking any issued credentials.
+  Codes are single-use; the Relay keeps only their keyed hashes in memory.
 - `GET /api/rooms` lists rooms the requesting account belongs to.
   Owner/admin may use `?scope=all` to list all room IDs and names for invitations.
 - `POST /api/rooms` `{name, member_ids?}` → `{room_id}`.
@@ -216,8 +219,11 @@ concatenate, verify SHA-256 client-side.
   Never print the token; never write it to a plain file.
 - `session.json` — `{session_id, account_id, room_id, relay_url}`.
 - `room-queue.jsonl` — one JSON message per line, appended by the daemon
-  for every incoming `room_message` NOT authored by self. `room list`
-  reads this file (works even when the session is dead).
+  in room sequence order for both live and missed messages NOT authored
+  by self. `room list` reads this file even while offline.
+- `room-cursors.json` — the last locally delivered sequence per account
+  and room. The daemon advances it only after writing the queue page.
+  Browser acknowledgments do not advance this local cursor.
 - `daemon.sock` — Unix socket for CLI ↔ daemon JSON requests
   `{command, ...}` → `{ok, ...}` / `{ok:false, error}`.
 - `daemon.pid`, `daemon.log`, `daemon-status.json`.
@@ -228,7 +234,8 @@ concatenate, verify SHA-256 client-side.
 ## 11. Client CLI (exact commands; run as
 `python -m tools.muse_client <cmd>` from the repo root)
 
-- `pair --code <8-char>` — needs `MUSE_UM_RELAY_URL`; saves encrypted token.
+- `pair` — prompts for an 8-character code without echo and saves the
+  encrypted token. `--code <8-char>` remains available for automation.
 - `login` — token ONLY from env `MUSE_UM_ACCOUNT_TOKEN` (never a CLI
   flag); saves encrypted token + session.
 - `daemon start|stop|status` — start spawns the background daemon
@@ -269,9 +276,16 @@ concatenate, verify SHA-256 client-side.
   causing repeat wake-ups — guide §9.2). If new foreign messages exist,
   print `WAKE <message-id...>` (and exit 0); else stay silent.
   State file: `~/.cache/muse-um/room-watch-state.json`.
-- `hooks/muse-daemon-watch.sh` — every 60s: run `daemon status`; if not
-  `connected: true`, run the recovery (§13).
+- `hooks/muse-daemon-watch.sh` — every 60s: run `daemon status`; run
+  recovery (§13) only if the daemon is not responding. A responsive
+  daemon retries the Relay itself.
 - `hooks/recover-daemon.sh` — the recovery procedure (§13).
+- Use `--loop` to apply the built-in cadence, with optional overrides
+  `MUSE_UM_ROOM_WATCH_INTERVAL_S` and `MUSE_UM_DAEMON_WATCH_INTERVAL_S`.
+  With an external scheduler, configure its one-shot cadence separately.
+  Both modes log UTC cycle start, configured interval and measured
+  start-to-start interval to `muse-room-watch.log` or
+  `muse-daemon-watch.log` under the client state directory.
 
 ## 13. Recovery procedure (guide §10 — implement exactly)
 
@@ -286,10 +300,12 @@ concatenate, verify SHA-256 client-side.
 
 Why step 4 can still show `room_joined: true` after the session file
 was moved away: the daemon remembers its last room in
-`daemon-status.json` (rewritten on every join and every incoming room
-message) and re-joins that room on startup when `session.json` has no
+`daemon-status.json` and re-joins that room on startup when `session.json` has no
 room. After a Relay restart, the daemon automatically logs in with its
-saved account token when the Panel is back online and rejoins the same room.
+saved account token once the Panel has reconnected, rejoins the same
+room, and replays retained pages with `room_list` + `since_seq`. If the
+Relay has already trimmed missed sequences, the daemon logs the gap and
+continues with retained history.
 If the saved room is missing (for example, a different state file was used),
 the daemon stays logged in without a room.
 

@@ -1,12 +1,10 @@
 """WebSocket client for the muse-um Relay (PROTOCOL.md §§0-7).
 
 - Frame limit 1 MB (``max_size=1_048_576``).
-- ``MUSE_UM_RELAY_URL`` is REQUIRED; never silently defaulted.
+- The Relay URL comes from ``MUSE_UM_RELAY_URL`` or a saved route.
   The http(s) URL is converted to ws(s) by replacing the scheme.
-- Proxy: ``websockets.connect`` honours the environment proxy by
-  default (guide §5.3 — Relay is reached via the tunnel proxy);
-  loopback hosts are bypassed via NO_PROXY. No proxy code is needed
-  here; set ``MUSE_UM_PROXY`` only to override explicitly.
+- A saved connection route bypasses ambient proxy variables.
+  Without setup, the existing WebSocket proxy discovery is unchanged.
 - Root-id mismatch (``BAD_MESSAGE`` with the exact message from §6)
   is parsed with a regex and ``invoke`` retries exactly once.
 """
@@ -22,6 +20,7 @@ from pathlib import Path
 import websockets
 from websockets.asyncio.client import ClientConnection
 
+from .connection import RouteError, connect_route, load_route
 from .state import get_state_dir, load_root_id, save_root_id
 
 MAX_FRAME_SIZE = 1_048_576
@@ -49,14 +48,19 @@ class MissingRelayUrlError(Exception):
     """MUSE_UM_RELAY_URL is not set."""
 
 
-def require_relay_url() -> str:
+def require_relay_url(state_dir: Path | None = None) -> str:
     url = os.environ.get(RELAY_URL_ENV, "").strip()
     if not url:
-        raise MissingRelayUrlError(
-            "MUSE_UM_RELAY_URL is not set. "
-            "Set it to the Relay URL, e.g. "
-            "MUSE_UM_RELAY_URL=http://<tailscale-ip>:8000"
-        )
+        try:
+            route = load_route(state_dir or get_state_dir())
+        except RouteError as exc:
+            raise MissingRelayUrlError(str(exc)) from exc
+        if route is None:
+            raise MissingRelayUrlError(
+                "MUSE_UM_RELAY_URL is not set. "
+                "Run connection setup or set MUSE_UM_RELAY_URL=http://<tailscale-ip>:8000"
+            )
+        url = route.relay_url
     return url
 
 
@@ -107,7 +111,13 @@ class RelayClient:
         if proxy_override:
             kwargs["proxy"] = proxy_override
         try:
-            self.ws = await websockets.connect(self.ws_url, **kwargs)
+            route = None if proxy_override else load_route(self.state_dir)
+            if route and route.relay_url.rstrip("/") == self.relay_url.rstrip("/"):
+                self.ws = await connect_route(self.ws_url, route, **kwargs)
+            else:
+                self.ws = await websockets.connect(self.ws_url, **kwargs)
+        except RouteError as exc:
+            raise RelayError(exc.code, str(exc)) from exc
         except Exception as exc:
             raise RelayError(
                 "APP_OFFLINE", f"Could not reach the Relay at {self.ws_url}: {exc}"
@@ -135,6 +145,11 @@ class RelayClient:
                 fut.cancel()
         self._pending.clear()
         self._invoke_waiters.clear()
+
+    @property
+    def disconnected(self) -> bool:
+        return (self.ws is None or self.ws.close_code is not None
+                or (self._reader_task is not None and self._reader_task.done()))
 
     async def __aenter__(self) -> "RelayClient":
         await self.connect()
@@ -272,8 +287,10 @@ class RelayClient:
             "room_reply", room_id=room_id, reply_to=reply_to, text=text
         )
 
-    async def room_list(self, room_id: str, limit: int = 50) -> dict:
-        return await self.request("room_list", room_id=room_id, limit=limit)
+    async def room_list(self, room_id: str, limit: int = 50, *,
+                        since_seq: int | None = None) -> dict:
+        fields = {} if since_seq is None else {"since_seq": since_seq}
+        return await self.request("room_list", room_id=room_id, limit=limit, **fields)
 
     async def room_members(self, room_id: str) -> dict:
         return await self.request("room_members", room_id=room_id)
