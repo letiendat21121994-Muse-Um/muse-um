@@ -98,6 +98,22 @@ class HostBackupTest(unittest.TestCase):
             backup.verify_snapshot(self.snapshot, self.root)
         self.assertEqual(list(self.root.iterdir()), [self.snapshot])
 
+    @unittest.skipUnless(os.name == "nt", "Windows live-state sharing regression")
+    def test_windows_copy_releases_live_state_before_writing_backup(self):
+        target = self.root / backup.STATE
+        original = self.state.read_bytes()
+        real_open = os.open
+
+        def open_after_save(path, *args, **kwargs):
+            if path == target:
+                storage.save(self.state, self.accounts, {}, self.audit)
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(backup.os, "open", side_effect=open_after_save):
+            backup.copy_private(self.state, target, live_state=True)
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(storage.load(self.state, 500)[1], {})
+
     @unittest.skipUnless(os.name == "posix", "POSIX permission check")
     def test_rejects_shared_backup_root(self):
         self.root.chmod(0o755)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager, nullcontext
 from datetime import date
 from pathlib import Path
 
@@ -105,11 +107,24 @@ def read_object(path: Path) -> dict:
     return value
 
 
-def copy_private(source: Path, target: Path) -> str:
-    digest = hashlib.sha256()
-    with source.open("rb") as src:
+@contextmanager
+def open_backup_input(source: Path, *, live_state: bool):
+    capture = live_state and os.name == "nt"
+    with storage.state_file_access(source) if capture else nullcontext(), source.open("rb") as src:
         if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
             raise BackupError("Backup inputs must be regular files.")
+        if not capture:
+            yield src
+            return
+        data = src.read()
+    # Release the live file and its lock before writing or syncing the backup.
+    with io.BytesIO(data) as src:
+        yield src
+
+
+def copy_private(source: Path, target: Path, *, live_state: bool = False) -> str:
+    digest = hashlib.sha256()
+    with open_backup_input(source, live_state=live_state) as src:
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
         with os.fdopen(fd, "wb") as dst:
             while chunk := src.read(1024 * 1024):
@@ -206,7 +221,7 @@ def create_snapshot(root: Path, config_path: Path, day: date) -> None:
                     sources[name] = REPO / Path(value)
             for name, source in sources.items():
                 try:
-                    files[name] = copy_private(source, stage / name)
+                    files[name] = copy_private(source, stage / name, live_state=name == STATE)
                 except OSError:
                     raise BackupError(f"Required backup input missing or unreadable: {name}.") from None
             fd = os.open(stage / MANIFEST, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
