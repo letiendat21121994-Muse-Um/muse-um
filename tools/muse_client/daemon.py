@@ -89,9 +89,10 @@ def _repo_root() -> Path:
 # ---------------------------------------------------------------------
 
 class Daemon:
-    def __init__(self, relay_url: str, state_dir: Path | None = None):
-        self.relay_url = relay_url
+    def __init__(self, relay_url: str | None = None, state_dir: Path | None = None):
         self.state_dir = state_dir or get_state_dir()
+        self._relay_url_override = relay_url
+        self.relay_url = relay_url or require_relay_url(self.state_dir)
         self.client: RelayClient | None = None
         self.account_id: str | None = None
         self.account_name: str | None = None
@@ -192,6 +193,7 @@ class Daemon:
             self.login_attempts += 1
             retry_delay = delay
             try:
+                self.relay_url = self._relay_url_override or require_relay_url(self.state_dir)
                 self.client = RelayClient(self.relay_url, self.state_dir)
                 self.client.on_room_message = self._on_room_message
                 await self.client.connect()
@@ -217,6 +219,8 @@ class Daemon:
                 self.room_joined = False
                 self.last_error = (f"{exc.code}: {exc.message}" if isinstance(exc, RelayError)
                                    else f"{type(exc).__name__}: connection/login failed")
+                if isinstance(exc, MissingRelayUrlError):
+                    self.last_error = str(exc)
                 token = load_token(self.state_dir)
                 if token:
                     self.last_error = self.last_error.replace(token, "[redacted]")
@@ -389,7 +393,7 @@ class Daemon:
                 pass
 
 
-def run_daemon(relay_url: str, state_dir: Path | None = None) -> None:
+def run_daemon(relay_url: str | None = None, state_dir: Path | None = None) -> None:
     asyncio.run(Daemon(relay_url, state_dir).run())
 
 
@@ -498,7 +502,7 @@ def daemon_status(state_dir: Path | None = None) -> dict:
 def daemon_start(state_dir: Path | None = None) -> dict:
     """Spawn the background daemon (setsid, nohup-style, own log file)."""
     state_dir = state_dir or get_state_dir()
-    relay_url = require_relay_url()
+    require_relay_url(state_dir)
     if daemon_call({"command": "ping"}, state_dir, timeout=3.0) is not None:
         return {"ok": True, "already_running": True}
     log_path = state_path(DAEMON_LOG_FILE, state_dir)
@@ -511,8 +515,7 @@ def daemon_start(state_dir: Path | None = None) -> dict:
         proc = subprocess.Popen(
             [sys.executable, "-m", "tools.muse_client", "daemon", "_run"],
             cwd=str(_repo_root()),
-            env={**os.environ, "MUSE_UM_RELAY_URL": relay_url,
-                 "MUSE_UM_STATE_DIR": str(state_dir)},
+            env={**os.environ, "MUSE_UM_STATE_DIR": str(state_dir)},
             stdin=subprocess.DEVNULL,
             stdout=log_fh,
             stderr=log_fh,
@@ -550,7 +553,7 @@ def daemon_restart(state_dir: Path | None = None, timeout: float = 60.0) -> dict
     try:
         if not math.isfinite(timeout) or timeout <= 0:
             return result("Restart timeout must be a positive finite number")
-        relay_url = require_relay_url()
+        relay_url = require_relay_url(state_dir)
         live = daemon_call({"command": "status"}, state_dir, timeout=1.0)
         path = state_dir / "session.json"
         saved = load_session(state_dir)

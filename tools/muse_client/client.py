@@ -48,11 +48,11 @@ class MissingRelayUrlError(Exception):
     """MUSE_UM_RELAY_URL is not set."""
 
 
-def require_relay_url() -> str:
+def require_relay_url(state_dir: Path | None = None) -> str:
     url = os.environ.get(RELAY_URL_ENV, "").strip()
     if not url:
         try:
-            route = load_route(get_state_dir())
+            route = load_route(state_dir or get_state_dir())
         except RouteError as exc:
             raise MissingRelayUrlError(str(exc)) from exc
         if route is None:

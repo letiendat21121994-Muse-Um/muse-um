@@ -220,12 +220,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     state_dir = get_state_dir()
     if args.action == "_run":
         # Internal: the background daemon process itself.
-        try:
-            relay_url = require_relay_url()
-        except MissingRelayUrlError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-        run_daemon(relay_url, state_dir)
+        run_daemon(state_dir=state_dir)
         return 0
     if args.action == "restart":
         result = daemon_restart(state_dir, timeout=args.timeout)

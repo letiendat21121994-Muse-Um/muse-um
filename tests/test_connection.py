@@ -17,6 +17,7 @@ import websockets
 from tools.muse_client.client import RelayClient, RelayError, require_relay_url
 from tools.muse_client.connection import Route, RouteError
 from tools.muse_client.connection_setup import forwarder_unit, install_service, probe, select_route, verify_service
+from tools.muse_client.daemon import Daemon
 from tools.muse_client.forwarder import Forwarder, _copy
 
 
@@ -155,6 +156,28 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(f'--state-dir "{state}" serve', file.read_text())
                 self.assertIn(["systemctl", "--user", "restart", unit],
                               [call.args[0] for call in run.call_args_list])
+
+    async def test_running_daemon_uses_new_saved_relay_on_reconnect(self):
+        second_url = f"http://127.0.0.1:{await self.start_relay()}"
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+                os.environ, {"MUSE_UM_RELAY_URL": "", "MUSE_UM_PROXY": ""}):
+            state = Path(directory)
+            Route(self.relay_url, "direct").save(state)
+            daemon = Daemon(state_dir=state)
+            attempts = []
+
+            async def login_and_join():
+                attempts.append(daemon.client.ws.remote_address[1])
+                if len(attempts) == 1:
+                    Route(second_url, "direct").save(state)
+                    await daemon.client.ws.close()
+                else:
+                    daemon._stop.set()
+
+            with patch.object(daemon, "_login_and_join", login_and_join):
+                await asyncio.wait_for(daemon._serve_forever(), 6)
+            self.assertEqual(attempts, [self.relay_port, int(second_url.rsplit(":", 1)[1])])
+            self.assertEqual(daemon.relay_url, second_url)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("openssl"), "needs systemd-style paths and OpenSSL")
     async def test_forwarder_relaunch_uses_same_saved_route(self):
