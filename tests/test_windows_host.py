@@ -183,3 +183,45 @@ class HostTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         log = (self.repo / "windows-launcher.log").read_text(encoding="utf-8-sig")
         self.assertIn("Missing .venv", log)
+
+    @unittest.skipUnless(sys.platform == "win32", "Requires Windows PowerShell")
+    def test_preflight_can_log_while_watchdog_is_running(self):
+        script = self.repo / "windows-autostart.ps1"
+        shutil.copyfile(host.REPO / script.name, script)
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", ".venv"],
+                       cwd=self.repo, check=True, timeout=30)
+        tools = self.repo / "tools"
+        tools.mkdir()
+        (tools / "windows_host.py").write_text(
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "if sys.argv[1] == 'watchdog':\n"
+            "    print('Watchdog ready')\n"
+            "    Path('ready').touch()\n"
+            "    while not Path('stop').exists():\n"
+            "        time.sleep(0.05)\n"
+            "else:\n"
+            "    print('Preflight ran')\n",
+            encoding="utf-8",
+        )
+        launcher = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+                    "RemoteSigned", "-File", str(script), "-Mode"]
+        watchdog = subprocess.Popen([*launcher, "Watchdog"], cwd=self.repo, stdout=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 15
+            while not (self.repo / "ready").exists():
+                self.assertIsNone(watchdog.poll(), "Watchdog exited before it was ready")
+                self.assertLess(time.monotonic(), deadline, "Watchdog startup timed out")
+                time.sleep(0.05)
+            check = subprocess.run([*launcher, "Check"], cwd=self.repo, capture_output=True, timeout=15)
+            self.assertEqual(check.returncode, 0, check.stderr)
+            self.assertIsNone(watchdog.poll())
+        finally:
+            (self.repo / "stop").touch()
+            try:
+                watchdog.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                watchdog.kill()
+                watchdog.wait()
+        self.assertIn("Preflight ran", (self.repo / "windows-launcher.log").read_text(encoding="utf-8-sig"))
+        self.assertIn("Watchdog ready", (self.repo / "windows-watchdog-launcher.log").read_text(encoding="utf-8-sig"))

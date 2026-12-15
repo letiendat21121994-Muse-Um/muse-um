@@ -6,7 +6,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $Repo = $PSScriptRoot
 $Python = Join-Path $Repo '.venv\Scripts\python.exe'
-$LauncherLog = Join-Path $Repo 'windows-launcher.log'
+$LogName = if ($Mode -in 'Watchdog', 'Relay', 'Panel') { "windows-$($Mode.ToLowerInvariant())-launcher.log" } else { 'windows-launcher.log' }
+$LauncherLog = Join-Path $Repo $LogName
 
 function Write-Launcher([string]$Message) {
     Add-Content -LiteralPath $LauncherLog -Encoding UTF8 -Value ("[{0:u}] [{1}] {2}" -f (Get-Date), $Mode, $Message)
@@ -93,6 +94,6 @@ try {
     }
     exit 0
 } catch {
-    try { Write-Launcher $_.Exception.Message } catch { [Console]::Error.WriteLine('Cannot write windows-launcher.log; check repo permissions.') }
+    try { Write-Launcher $_.Exception.Message } catch { [Console]::Error.WriteLine("Cannot write ${LogName}; check repo permissions.") }
     exit 2
 }

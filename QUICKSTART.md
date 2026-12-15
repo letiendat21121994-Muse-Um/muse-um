@@ -77,7 +77,8 @@ Watchdog kiểm tra bind và `/health`, tự khởi động lại Relay/Panel v�
 Sau `WATCHDOG_ALERT_SECONDS` (mặc định 120 giây), nó ghi `ALERT` trong
 `windows-watchdog.log` và cập nhật `windows-watchdog-status.json` theo từng
 thành phần. Khi Relay truy cập được, `/health` trả thêm `host_watchdog`; khi
-Relay đang tắt, xem file local. Log từng tiến trình: `windows-relay.log` và
+Relay đang tắt, xem file local. Lỗi launcher lúc boot ghi vào
+`windows-watchdog-launcher.log`. Log từng tiến trình: `windows-relay.log` và
 `windows-panel.log`. Dừng/chạy lại bằng `Stop-ScheduledTask -TaskName
 'Muse-UM Watchdog'` / `Start-ScheduledTask -TaskName 'Muse-UM Watchdog'`.
 Chỉ cho phép các IP Tailscale đã duyệt qua firewall, không bind mọi
