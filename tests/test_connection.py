@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -16,7 +17,7 @@ import websockets
 
 from tools.muse_client.client import RelayClient, RelayError, require_relay_url
 from tools.muse_client.connection import Route, RouteError
-from tools.muse_client.connection_setup import forwarder_unit, install_service, probe, select_route, verify_service
+from tools.muse_client.connection_setup import forwarder_unit, install_service, probe, select_route
 from tools.muse_client.daemon import Daemon
 from tools.muse_client.forwarder import Forwarder, _copy
 
@@ -214,34 +215,57 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
             unit = (state / "systemd" / "user" / unit_name).read_text()
             self.assertIn("WantedBy=default.target", unit)
             self.assertIn("Restart=always", unit)
+            self.assertIn("Type=notify", unit)
+            self.assertIn("NotifyAccess=main", unit)
             cwd = next(line.split("=", 1)[1] for line in unit.splitlines()
                        if line.startswith("WorkingDirectory="))
             argv = shlex.split(next(line.split("=", 1)[1] for line in unit.splitlines()
                                     if line.startswith("ExecStart=")))
-            process = None
-            try:
-                for _ in range(2):
-                    process = await asyncio.create_subprocess_exec(*argv, cwd=cwd, stdout=subprocess.DEVNULL,
-                                                                   stderr=subprocess.DEVNULL)
-                    await verify_service(route)
-                    with self.assertRaises(RouteError) as untrusted:
-                        await probe(replace(route, relay_url=route.relay_url.replace("relay.invalid", "other.invalid")))
-                    self.assertEqual(untrusted.exception.code, "RELAY_TLS_CERT")
-                    # The WebSocket Host remains the Relay; ambient proxy cannot hijack the route.
-                    with patch.dict(os.environ, {"MUSE_UM_RELAY_URL": "", "MUSE_UM_PROXY": "",
-                                                 "MUSE_UM_STATE_DIR": directory,
-                                                 "HTTP_PROXY": "http://127.0.0.1:1"}):
-                        async with RelayClient(require_relay_url(), state) as client:
-                            self.assertEqual((await client.request("status"))["type"], "status_result")
-                    process.kill()
-                    await process.wait()
+            second_state = state / "second"
+            route.save(second_state)
+            second_argv = [str(second_state) if arg == str(state) else arg for arg in argv]
+            loop = asyncio.get_running_loop()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifications:
+                address = str(state / "notify.sock")
+                notifications.bind(address)
+                notifications.setblocking(False)
+                env = {**os.environ, "NOTIFY_SOCKET": address}
+                for iteration in range(2):
+                    process = await asyncio.create_subprocess_exec(
+                        *argv, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                    )
+                    try:
+                        self.assertEqual(await asyncio.wait_for(loop.sock_recv(notifications, 1024), 5),
+                                         b"READY=1")
+                        if iteration == 0:
+                            second = await asyncio.create_subprocess_exec(
+                                *second_argv, cwd=cwd, env=env, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                            try:
+                                self.assertEqual(await asyncio.wait_for(second.wait(), 5), 1)
+                                with self.assertRaises(BlockingIOError):
+                                    notifications.recv(1024)
+                            finally:
+                                if second.returncode is None:
+                                    second.kill()
+                                    await second.wait()
+                        await probe(route)
+                        with self.assertRaises(RouteError) as untrusted:
+                            await probe(replace(route, relay_url=route.relay_url.replace("relay.invalid", "other.invalid")))
+                        self.assertEqual(untrusted.exception.code, "RELAY_TLS_CERT")
+                        # The WebSocket Host remains the Relay; ambient proxy cannot hijack the route.
+                        with patch.dict(os.environ, {"MUSE_UM_RELAY_URL": "", "MUSE_UM_PROXY": "",
+                                                     "MUSE_UM_STATE_DIR": directory,
+                                                     "HTTP_PROXY": "http://127.0.0.1:1"}):
+                            async with RelayClient(require_relay_url(), state) as client:
+                                self.assertEqual((await client.request("status"))["type"], "status_result")
+                    finally:
+                        process.kill()
+                        await process.wait()
                     with self.assertRaises(RelayError) as stopped:
                         await RelayClient(route.relay_url, state).connect()
                     self.assertEqual(stopped.exception.code, "FORWARDER_UNREACHABLE")
-            finally:
-                if process is not None and process.returncode is None:
-                    process.kill()
-                    await process.wait()
             self.assertEqual({target.decode() for target in self.targets},
                              {f"relay.invalid:{self.relay_port}"})
 

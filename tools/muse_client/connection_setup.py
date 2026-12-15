@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from dataclasses import replace
@@ -113,6 +114,9 @@ Description=Muse Um loopback CONNECT forwarder
 StartLimitIntervalSec=0
 
 [Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=10
 WorkingDirectory={_unit_path(repo)}
 ExecStart={_unit_quote(Path(sys.executable))} -m tools.muse_client.connection_setup --state-dir {_unit_quote(state_dir.resolve())} serve
 Restart=always
@@ -126,17 +130,6 @@ WantedBy=default.target
     _systemctl("restart", unit)
 
 
-async def verify_service(route: Route) -> None:
-    for attempt in range(10):
-        try:
-            await probe(route)
-            return
-        except RouteError as exc:
-            if exc.code != "FORWARDER_UNREACHABLE" or attempt == 9:
-                raise
-            await asyncio.sleep(0.2)
-
-
 def save_setup(route: Route, state_dir: Path) -> None:
     unit = forwarder_unit(state_dir)
     try:
@@ -147,7 +140,7 @@ def save_setup(route: Route, state_dir: Path) -> None:
         route.save(state_dir)
         try:
             install_service(state_dir)
-            asyncio.run(verify_service(route))
+            asyncio.run(probe(route))
         except (RouteError, OSError, ValueError):
             if old:
                 old.save(state_dir)
@@ -171,8 +164,14 @@ async def serve(route: Route) -> None:
     if route.mode != "forwarder":
         raise RouteError("ROUTE_CONFIG", "Set up forwarder mode before starting the service.")
     server = await Forwarder(route).start()
-    print("Forwarder listening on loopback", flush=True)
     async with server:
+        if address := os.environ.get("NOTIFY_SOCKET"):
+            if address.startswith("@"):
+                address = "\0" + address[1:]
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
+                notifier.settimeout(2)
+                notifier.sendto(b"READY=1", address)
+        print("Forwarder listening on loopback", flush=True)
         await server.serve_forever()
 
 
