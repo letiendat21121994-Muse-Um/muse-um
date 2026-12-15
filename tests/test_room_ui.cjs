@@ -34,3 +34,36 @@ test("browser ack skips expired history but waits for gaps in retained history",
   await vm.runInContext('loadMessages("older")', context);
   assert.deepEqual(calls, [8]);
 });
+
+test("pair form can request troubleshooting expiry and invalidate unused codes", async () => {
+  const nodes = new Map();
+  const button = {};
+  const calls = [];
+  const context = vm.createContext({
+    document: {
+      getElementById(id) {
+        if (!nodes.has(id)) nodes.set(id, {querySelector: () => button});
+        return nodes.get(id);
+      }
+    },
+    FormData: class {
+      constructor(form) { return Object.entries(form.values); }
+    },
+    async fetch(path, options) {
+      if (path === "/api/session") return new Promise(() => {});
+      assert.equal(path, "/api/pair");
+      calls.push(JSON.parse(options.body));
+      return {ok: true, json: async () => ({expires_in: calls.at(-1).ttl_seconds})};
+    }
+  });
+  vm.runInContext(fs.readFileSync(require.resolve("../app/static/app.js"), "utf8"), context);
+  const form = nodes.get("pair");
+  for (const ttl of [300, 1800]) {
+    form.values = {account_id: "account", ttl_seconds: String(ttl)};
+    if (ttl === 1800) form.values.replace_existing = "on";
+    form.onsubmit({preventDefault() {}, currentTarget: form});
+    await new Promise(setImmediate);
+    assert.deepEqual(calls.at(-1), {account_id: "account", ttl_seconds: ttl, replace_existing: ttl === 1800});
+    assert.match(nodes.get("one-time").textContent, new RegExp("hết hạn sau " + ttl / 60 + " phút"));
+  }
+});

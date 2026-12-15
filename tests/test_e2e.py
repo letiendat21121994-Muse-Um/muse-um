@@ -403,6 +403,13 @@ def main() -> int:
 
     relay = panel = None
     try:
+        connection_tests = subprocess.run(
+            [PY, "-m", "unittest", "discover", "-v", "-s", "tests", "-p", "test_connection.py"],
+            cwd=REPO_ROOT, capture_output=True, text=True, timeout=90,
+        )
+        step("managed connection incident simulations", connection_tests.returncode == 0,
+             connection_tests.stderr.strip() if connection_tests.returncode else "")
+
         # --- 1. Relay ------------------------------------------------------
         relay_argv = None
         if (REPO_ROOT / "relay" / "main.py").exists():
@@ -1334,6 +1341,19 @@ print(json.dumps(checks))
         step("member cannot perform administrative mutations",
              all(http_json("POST", path, {}, authenticated=False, headers=member_headers)[0] == 403
                  for path in admin_endpoints))
+        _, troubleshooting = http_json("POST", "/api/accounts", {"name": "Troubleshooting"})
+        pair_request = {"account_id": troubleshooting["account_id"]}
+        short_status, short_code = http_json("POST", "/api/pair", pair_request)
+        long_status, long_code = http_json("POST", "/api/pair",
+                                          {**pair_request, "ttl_seconds": 1800, "replace_existing": True})
+        invalid_status, _ = http_json("POST", "/api/pair", {**pair_request, "ttl_seconds": 1801})
+        step("admin can reissue a bounded troubleshooting code without retaining the old code",
+             short_status == long_status == 200 and short_code["expires_in"] == 300
+             and long_code["expires_in"] == 1800 and invalid_status == 400
+             and asyncio.run(ws_pair_code_rejected(short_code["code"]))
+             and asyncio.run(ws_credential("pair", code=long_code["code"])).get("account_id")
+             == troubleshooting["account_id"]
+             and asyncio.run(ws_pair_code_rejected(long_code["code"])))
         _, owner_rooms = http_json("GET", "/api/rooms")
         all_status, all_rooms = http_json("GET", "/api/rooms?scope=all")
         step("only administrators can list all rooms and invite themselves into a pre-existing room",

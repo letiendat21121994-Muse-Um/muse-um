@@ -11,9 +11,8 @@ written parts interoperate. Do NOT invent other message types or field names.
   Use `websockets.serve(..., max_size=1_048_576)` with a `process_request`
   hook for HTTP. WebSocket frame limit is **1_048_576 bytes (1 MB)** — never
   send a larger frame; large files use 256 KB chunks (see §7).
-- `MUSE_UM_RELAY_URL` (e.g. `http://127.0.0.1:8000` for local demo,
-  `http://<tailscale-ip>:8000` for real use) is **REQUIRED** for every
-  client command. If unset, the client MUST exit with a clear error
+- The client uses `MUSE_UM_RELAY_URL` when set, otherwise the Relay URL
+  from connection setup. If neither is available, report
   `MUSE_UM_RELAY_URL is not set`. Never silently default to 127.0.0.1.
   The HTTP(S) URL is converted to ws(s) by replacing the scheme
   (`http` → `ws`, `https` → `wss`).
@@ -191,7 +190,11 @@ concatenate, verify SHA-256 client-side.
 - `POST /api/accounts` `{name, role?}` → `{account_id, name, token, role}`
   (token shown ONCE; the UI must tell the operator to copy it now).
 - `GET /api/accounts` → `[{account_id, name, role, revoked}]` (never tokens).
-- `POST /api/pair` `{account_id}` → `{code, expires_in: 300}`.
+- `POST /api/pair` `{account_id, ttl_seconds?, replace_existing?}` →
+  `{code, expires_in}`. The default is 300 seconds; administrators may
+  request up to 1800 seconds. Set `replace_existing: true` to invalidate all
+  outstanding codes for that account without revoking any issued credentials.
+  Codes are single-use; the Relay keeps only their keyed hashes in memory.
 - `GET /api/rooms` lists rooms the requesting account belongs to.
   Owner/admin may use `?scope=all` to list all room IDs and names for invitations.
 - `POST /api/rooms` `{name, member_ids?}` → `{room_id}`.
@@ -228,7 +231,8 @@ concatenate, verify SHA-256 client-side.
 ## 11. Client CLI (exact commands; run as
 `python -m tools.muse_client <cmd>` from the repo root)
 
-- `pair --code <8-char>` — needs `MUSE_UM_RELAY_URL`; saves encrypted token.
+- `pair` — prompts for an 8-character code without echo and saves the
+  encrypted token. `--code <8-char>` remains available for automation.
 - `login` — token ONLY from env `MUSE_UM_ACCOUNT_TOKEN` (never a CLI
   flag); saves encrypted token + session.
 - `daemon start|stop|status` — start spawns the background daemon

@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
 import os
 import re
 import sys
+import warnings
 from pathlib import Path
 
 from .chunked import read_file_full, upload_chunked
@@ -125,7 +127,19 @@ def cmd_pair(args: argparse.Namespace) -> int:
         relay_url = require_relay_url()
     except MissingRelayUrlError as exc:
         return _fail(str(exc), 2)
-    code = args.code.strip().upper()
+    code = args.code
+    if code is None:
+        if not sys.stdin.isatty():
+            return _fail("interactive pairing needs a terminal", 2)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                code = getpass.getpass("Pair code: ")
+        except EOFError:
+            return _fail("no pair code entered", 2)
+        except getpass.GetPassWarning:
+            return _fail("could not suppress echo for interactive pairing", 2)
+    code = code.strip().upper()
     if not PAIR_CODE_RE.match(code):
         return _fail("pair code must be 8 chars from A-Z (no 0/O/1/I) and 2-9", 2)
 
@@ -410,7 +424,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_pair = sub.add_parser("pair", help="pair with an 8-char code, save token")
-    p_pair.add_argument("--code", required=True, help="8-char pair code")
+    p_pair.add_argument("--code", help="8-char code; omit to enter it without echo")
     p_pair.set_defaults(func=cmd_pair)
 
     p_login = sub.add_parser(

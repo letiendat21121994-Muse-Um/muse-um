@@ -1,0 +1,155 @@
+"""Offline incident simulations for the managed Relay connection routes."""
+import asyncio
+import json
+import os
+import shlex
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import websockets
+
+from tools.muse_client.client import RelayClient, RelayError, require_relay_url
+from tools.muse_client.connection import Route, RouteError
+from tools.muse_client.connection_setup import UNIT, install_service, probe, select_route, verify_service
+from tools.muse_client.forwarder import _copy
+
+
+class ConnectionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        async def relay(ws):
+            async for message in ws:
+                request = json.loads(message)
+                await ws.send(json.dumps({"type": "status_result", "id": request["id"]}))
+
+        self.relay = await websockets.serve(relay, "127.0.0.1", 0)
+        self.addAsyncCleanup(self.relay.wait_closed)
+        self.addCleanup(self.relay.close)
+        self.relay_port = self.relay.sockets[0].getsockname()[1]
+        self.relay_url = f"http://127.0.0.1:{self.relay_port}"
+        self.targets = []
+
+    async def proxy(self, behavior="tunnel"):
+        async def handle(reader, writer):
+            remote = None
+            tasks = []
+            try:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                self.targets.append(headers.split(b"\r\n", 1)[0].split()[1])
+                status = b"403 Forbidden" if behavior == "reject" else b"200 Connection Established"
+                writer.write(b"HTTP/1.1 " + status + b"\r\n\r\n")
+                await writer.drain()
+                if behavior != "tunnel":
+                    return
+                upstream, remote = await asyncio.open_connection("127.0.0.1", self.relay_port)
+                tasks = [asyncio.create_task(_copy(reader, remote)),
+                         asyncio.create_task(_copy(upstream, writer))]
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                writer.close()
+                if remote:
+                    remote.close()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(server.close)
+        return f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+
+    async def test_wrong_proxy_port_rejected_or_silent_tls(self):
+        for behavior, code in (("reject", "PROXY_CONNECT_REJECTED"),
+                               ("empty", "TUNNEL_NO_RELAY_RESPONSE")):
+            proxy = await self.proxy(behavior)
+            for mode in ("proxy", "forwarder"):
+                with self.subTest(behavior=behavior, mode=mode):
+                    stages = []
+                    with self.assertRaisesRegex(RouteError, "No verified route"):
+                        await select_route(self.relay_url.replace("http:", "https:"),
+                                           mode, proxy, 8879, None, stages.append)
+                    self.assertTrue(any(code in stage for stage in stages), stages)
+
+    async def test_direct_permission_denied_falls_back_to_working_proxy(self):
+        proxy = await self.proxy()
+        real_connect = websockets.connect
+
+        def connect(*args, **kwargs):
+            if kwargs["proxy"] is None:
+                raise PermissionError(1, "Operation not permitted")
+            return real_connect(*args, **kwargs)
+
+        stages = []
+        with patch("tools.muse_client.connection.websockets.connect", connect):
+            route = await select_route(self.relay_url, "auto", proxy, 8879, None, stages.append)
+        self.assertEqual(route.mode, "proxy")
+        self.assertIn("DIRECT_DENIED", stages[0])
+        self.assertEqual(self.targets, [f"127.0.0.1:{self.relay_port}".encode()])
+
+    async def test_connected_on_wrong_tailnet_is_not_accepted(self):
+        status = {"BackendState": "Running", "CurrentTailnet": {"MagicDNSSuffix": "wrong.invalid"}}
+        with patch("tools.muse_client.connection_setup.subprocess.run") as run:
+            run.return_value.stdout = json.dumps(status).encode()
+            with self.assertRaises(RouteError) as error:
+                await select_route(self.relay_url, "auto", None, 8879, "right.invalid", self.fail)
+            self.assertEqual(error.exception.code, "WRONG_TAILNET")
+            self.assertEqual(run.call_args.args[0][1:], ["status", "--json"])
+            run.return_value.stdout = json.dumps({"BackendState": "Running"}).encode()
+            with self.assertRaises(RouteError) as unverified:
+                await select_route(self.relay_url, "auto", None, 8879, "right.invalid", self.fail)
+            self.assertEqual(unverified.exception.code, "TAILNET_UNVERIFIED")
+
+    @unittest.skipUnless(os.name == "posix", "Linux service process simulation")
+    async def test_forwarder_relaunch_uses_same_saved_route(self):
+        proxy = await self.proxy()
+        reservation = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
+        port = reservation.sockets[0].getsockname()[1]
+        reservation.close()
+        await reservation.wait_closed()
+        with tempfile.TemporaryDirectory(prefix="muse VM ") as directory:
+            state = Path(directory)
+            route = Route(self.relay_url, "forwarder", proxy, port)
+            route.save(state)
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}), patch(
+                    "tools.muse_client.connection_setup.subprocess.run") as run:
+                install_service(state)
+            self.assertEqual([call.args[0] for call in run.call_args_list], [
+                ["loginctl", "enable-linger"], ["systemctl", "--user", "daemon-reload"],
+                ["systemctl", "--user", "enable", UNIT], ["systemctl", "--user", "restart", UNIT],
+            ])
+            unit = (state / "systemd" / "user" / UNIT).read_text()
+            self.assertIn("WantedBy=default.target", unit)
+            self.assertIn("Restart=always", unit)
+            cwd = next(line.split("=", 1)[1] for line in unit.splitlines()
+                       if line.startswith("WorkingDirectory="))
+            argv = shlex.split(next(line.split("=", 1)[1] for line in unit.splitlines()
+                                    if line.startswith("ExecStart=")))
+            process = None
+            try:
+                for _ in range(2):
+                    process = await asyncio.create_subprocess_exec(*argv, cwd=cwd, stdout=subprocess.DEVNULL,
+                                                                   stderr=subprocess.DEVNULL)
+                    await verify_service(route)
+                    # The WebSocket Host remains the Relay; ambient proxy cannot hijack the route.
+                    with patch.dict(os.environ, {"MUSE_UM_RELAY_URL": "", "MUSE_UM_PROXY": "",
+                                                 "MUSE_UM_STATE_DIR": directory,
+                                                 "HTTP_PROXY": "http://127.0.0.1:1"}):
+                        async with RelayClient(require_relay_url(), state) as client:
+                            self.assertEqual((await client.request("status"))["type"], "status_result")
+                    process.kill()
+                    await process.wait()
+                    with self.assertRaises(RelayError) as stopped:
+                        await RelayClient(route.relay_url, state).connect()
+                    self.assertEqual(stopped.exception.code, "FORWARDER_UNREACHABLE")
+            finally:
+                if process is not None and process.returncode is None:
+                    process.kill()
+                    await process.wait()
+            self.assertEqual({target.decode() for target in self.targets},
+                             {f"127.0.0.1:{self.relay_port}"})
+
+
+if __name__ == "__main__":
+    unittest.main()
