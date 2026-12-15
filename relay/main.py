@@ -181,9 +181,10 @@ class RelayState:
         prior = self.accounts.get(account_id, {}).get("token_hashes", [])
         self.commit(accounts=self.accounts | {account_id: account}, event=event)
         revoked = {_token_id(digest) for digest in prior if digest not in account["token_hashes"]}
-        if revoked:
+        if revoked or account["revoked"]:
             for ws, meta in self.conn_meta.items():
-                if ws is not reply_socket and meta["account_id"] == account_id and meta.get("token_id") in revoked:
+                if (ws is not reply_socket and meta["account_id"] == account_id
+                        and (account["revoked"] or meta.get("token_id") in revoked)):
                     asyncio.create_task(ws.close(4001, "account credential revoked"))
 
     def issue_pair_token(self, account_id: str) -> str:

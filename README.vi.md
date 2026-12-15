@@ -696,7 +696,11 @@ và được poll bằng `run_command {"id": ...}` cho tới khi `finished`.
 
 ```bash
 .venv/bin/python tests/test_e2e.py
+.venv/bin/python tests/test_member_onboarding.py
 ```
+
+Quy trình nối thành viên thứ ba (Muse Ads) với phân quyền `member` xem tại
+[`docs/muse-ads-onboarding.md`](docs/muse-ads-onboarding.md).
 
 Mỗi bước in `[PASS]`/`[FAIL]`; exit code khác 0 nếu có bước fail. Test tự
 dọn dẹp tiến trình và thư mục tạm khi xong (`--keep-logs` để giữ lại log

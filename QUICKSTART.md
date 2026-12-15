@@ -157,8 +157,10 @@ Logs: `.quickstart/relay.log`, `.quickstart/panel.log`.
 
 ```bash
 .venv/bin/python tests/test_e2e.py
+.venv/bin/python tests/test_member_onboarding.py
 ```
 
 Test E2E chạy thật toàn bộ chuỗi (Relay + Panel + 2 client + phòng +
 invoke + upload chunked ~600 KB + SHA-256), in `[PASS]`/`[FAIL]` từng bước.
-Chi tiết trong `README.md` mục 14.
+Chi tiết trong `README.md` mục 14; quy trình nối thành viên thứ ba (Muse Ads)
+và phân quyền `member` xem tại [`docs/muse-ads-onboarding.md`](docs/muse-ads-onboarding.md).
