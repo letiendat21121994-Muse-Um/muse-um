@@ -154,13 +154,14 @@ class Daemon:
     def _schedule_room_sync(self, room_id: str) -> None:
         self._live_messages.setdefault(room_id, {})
 
-    async def _sync_room(self, room_id: str) -> None:
+    async def _sync_room(self, room_id: str) -> dict:
         async with self._sync_lock:
             assert self.client is not None and self.account_id is not None
             cursors = self._room_cursors.setdefault(self.account_id, {})
             live = self._live_messages.setdefault(room_id, {})
             since = cursors.get(room_id, 0)
             target = None
+            synced = 0
             while target is None or since < target:
                 try:
                     page = await self.client.room_list(
@@ -198,6 +199,7 @@ class Daemon:
                             and message_id not in self._queued_ids):
                         append_queue(message, self.state_dir)
                         self._queued_ids.add(message_id)
+                        synced += 1
                 if next_seq != since:
                     save_room_cursors(
                         {**self._room_cursors, self.account_id: {**cursors, room_id: next_seq}},
@@ -210,6 +212,11 @@ class Daemon:
                 cursors[room_id] = since = next_seq
             if not live:
                 self._live_messages.pop(room_id, None)
+            return {
+                "cursor": since,
+                "last_seq": target if target is not None else since,
+                "synced": synced,
+            }
 
     async def _join_room(self, room_id: str) -> None:
         assert self.client is not None
@@ -360,6 +367,31 @@ class Daemon:
         if self.client is None or not self.connected:
             return {"ok": False, "error": "daemon is not connected to the Relay"}
         try:
+            if command == "sync":
+                if not self.room_id:
+                    return {"ok": False, "error": "no room joined"}
+                info = await self._sync_room(self.room_id)
+                self.write_status()
+                return {
+                    "ok": True,
+                    "source": "daemon",
+                    "room_id": self.room_id,
+                    **info,
+                    "pending_room_messages": len(read_queue(self.state_dir)),
+                }
+            if command == "list":
+                room_id = req.get("room_id") or self.room_id
+                if not room_id:
+                    return {"ok": False, "error": "no room joined"}
+                if room_id == self.room_id:
+                    await self._sync_room(room_id)
+                    self.write_status()
+                limit = req.get("limit", 50)
+                since_seq = req.get("since_seq")
+                messages = await fetch_room_list_pages(
+                    self.client, room_id, limit=limit, since_seq=since_seq
+                )
+                return {"ok": True, "source": "daemon", "messages": messages}
             if command == "post":
                 if not self.room_id:
                     return {"ok": False, "error": "no room joined"}
@@ -462,6 +494,97 @@ class Daemon:
         while not self._stop.is_set():
             await asyncio.sleep(STATUS_WRITE_INTERVAL_S)
             self.write_status()
+
+
+async def fetch_room_list_pages(
+    client: RelayClient,
+    room_id: str,
+    *,
+    limit: int = 50,
+    since_seq: int | None = None,
+) -> list[dict]:
+    """Fetch live room history from Relay, paginating when since_seq is used."""
+    if since_seq is None:
+        res = await client.room_list(room_id, limit=limit)
+        return list(res.get("messages") or [])
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise RelayError("BAD_MESSAGE", "limit must be a non-negative integer")
+    messages: list[dict] = []
+    cursor = since_seq
+    remaining = limit
+    while remaining > 0:
+        page = await client.room_list(
+            room_id, limit=min(remaining, 100), since_seq=cursor
+        )
+        batch = list(page.get("messages") or [])
+        messages.extend(batch)
+        next_seq = page.get("next_seq", cursor)
+        last_seq = page.get("last_seq")
+        if not batch or next_seq == cursor or (last_seq is not None and next_seq >= last_seq):
+            break
+        cursor = next_seq
+        remaining -= len(batch)
+    return messages
+
+
+async def sync_room_direct(
+    client: RelayClient, account_id: str, room_id: str, state_dir: Path
+) -> dict:
+    """Catch up room-queue.jsonl and room-cursors.json without a running daemon."""
+    room_cursors = _read_dict(state_dir / ROOM_CURSOR_FILE)
+    cursors = room_cursors.setdefault(account_id, {})
+    queued_ids = {
+        msg.get("id") for msg in read_queue(state_dir) if isinstance(msg, dict)
+    }
+    since = cursors.get(room_id, 0)
+    if type(since) is not int or since < 0:
+        since = 0
+    target = None
+    synced = 0
+    while target is None or since < target:
+        try:
+            page = await client.room_list(
+                room_id, limit=ROOM_SYNC_PAGE_SIZE, since_seq=since
+            )
+        except RelayError as exc:
+            if exc.code != "BAD_MESSAGE" or target is not None or since == 0:
+                raise
+            page = await client.room_list(
+                room_id, limit=ROOM_SYNC_PAGE_SIZE, since_seq=0
+            )
+            if page["last_seq"] >= since:
+                raise
+            save_room_cursors(
+                {**room_cursors, account_id: {**cursors, room_id: 0}},
+                state_dir,
+            )
+            cursors[room_id] = since = 0
+        if target is None:
+            target = page["last_seq"]
+        next_seq = page["next_seq"]
+        for message in sorted(page["messages"], key=lambda m: m["seq"]):
+            message_id = message["id"]
+            if (
+                message.get("author_account_id") != account_id
+                and message_id not in queued_ids
+            ):
+                append_queue(message, state_dir)
+                queued_ids.add(message_id)
+                synced += 1
+        if next_seq != since:
+            save_room_cursors(
+                {**room_cursors, account_id: {**cursors, room_id: next_seq}},
+                state_dir,
+            )
+        if next_seq == since:
+            break
+        cursors[room_id] = since = next_seq
+    return {
+        "room_id": room_id,
+        "cursor": since,
+        "last_seq": target if target is not None else since,
+        "synced": synced,
+    }
 
 
 def run_daemon(relay_url: str, state_dir: Path | None = None) -> None:

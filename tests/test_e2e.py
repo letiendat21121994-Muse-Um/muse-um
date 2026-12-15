@@ -657,13 +657,20 @@ def main() -> int:
         step("post 3 more messages (A)", ok, "" if ok else "posts failed")
         if not ok:
             return summary()
-        # B's queue (foreign messages only) is, in time order:
-        #   post_a, reply_a2, extra[0], extra[1], extra[2]
+        # Live room history (including B's own reply_b) is, in time order:
+        #   post_a, reply_b, reply_a2, extra[0], extra[1], extra[2]
         r = run_client(state_b, "room", "list", "--limit", "2")
         found = MSG_RE.findall(r.stdout + r.stderr)
-        step("room list --limit 2 returns OLDEST 2",
-             found[:2] == [post_a, reply_a2],
-             f"got {found[:2]}, expected [{post_a}, {reply_a2}]")
+        step("room list --limit 2 returns OLDEST 2 (live, includes own messages)",
+             found[:2] == [post_a, reply_b],
+             f"got {found[:2]}, expected [{post_a}, {reply_b}]")
+        # B's local queue (foreign messages only) is, in time order:
+        #   post_a, reply_a2, extra[0], extra[1], extra[2]
+        r_local = run_client(state_b, "room", "list", "--local", "--limit", "2")
+        found_local = MSG_RE.findall(r_local.stdout + r_local.stderr)
+        step("room list --local --limit 2 returns OLDEST 2 from local queue",
+             found_local[:2] == [post_a, reply_a2],
+             f"got {found_local[:2]}, expected [{post_a}, {reply_a2}]")
 
         # --- 8. invoke: exact result shapes (app/panel.py) ---------------
         # BOOTSTRAP: no root-id has ever been stored in this fresh state
@@ -1708,6 +1715,135 @@ asyncio.run(runner.run())
         step("daemon recovers after Relay restores an older seq and delivers the new message once",
              status == 200 and wait_queue_contains(state_b, new_message["id"])
              and queue_ids() == caught_up + [new_message["id"]])
+
+        # --- 17. Incident simulation: room list live sync, stale-queue hook wake,
+        #         and dead-daemon auto-restart via muse-daemon-watch.sh -----------
+        own_post_r = run_client(state_b, "room", "post", "--text", "own message from B")
+        own_match = MSG_RE.search(own_post_r.stdout + own_post_r.stderr)
+        own_live_id = own_match.group(0) if own_match else None
+        status_f1, f1_msg = http_json(
+            "POST", messages_path,
+            {"text": "live sync check 1", "idempotency_key": "live-sync-1"},
+            authenticated=False, headers=room_headers,
+        )
+        live_list_r = run_client(state_b, "room", "list", "--limit", "100")
+        live_items = [json.loads(line) for line in live_list_r.stdout.splitlines() if line.strip()]
+        live_ids = [item.get("id") for item in live_items]
+        own_seq = next((item.get("seq") for item in live_items if item.get("id") == own_live_id), None)
+        step("room list returns live room history including own messages",
+             own_post_r.returncode == 0 and status_f1 == 200 and live_list_r.returncode == 0
+             and own_live_id in live_ids and f1_msg.get("id") in live_ids
+             and isinstance(own_seq, int))
+
+        # Stop daemon B -> local queue freezes; post while daemon B is stopped.
+        stop_b_inc = run_client(state_b, "daemon", "stop")
+        status_f2, f2_msg = http_json(
+            "POST", messages_path,
+            {"text": "posted while B daemon stopped", "idempotency_key": "live-sync-2"},
+            authenticated=False, headers=room_headers,
+        )
+        f2_id = f2_msg.get("id")
+        direct_list_r = run_client(state_b, "room", "list", "--limit", "100")
+        direct_ids = [json.loads(line).get("id") for line in direct_list_r.stdout.splitlines() if line.strip()]
+        since_r = run_client(state_b, "room", "list", "--since-seq", str(own_seq or 0), "--limit", "100")
+        since_ids = [json.loads(line).get("id") for line in since_r.stdout.splitlines() if line.strip()]
+        step("room list stays live (not stale) when daemon is stopped and supports --since-seq",
+             stop_b_inc.returncode == 0 and status_f2 == 200
+             and direct_list_r.returncode == 0 and own_live_id in direct_ids and f2_id in direct_ids
+             and since_r.returncode == 0 and f2_id in since_ids and own_live_id not in since_ids)
+
+        offline_env = {**client_env(state_b), "MUSE_UM_RELAY_URL": "http://127.0.0.1:1"}
+        offline_list_r = subprocess.run(
+            [PY, "-m", "tools.muse_client", "room", "list", "--limit", "10"],
+            cwd=str(REPO_ROOT), env=offline_env, capture_output=True, text=True, timeout=15,
+        )
+        offline_items = [json.loads(line) for line in offline_list_r.stdout.splitlines() if line.strip()]
+        step("room list falls back to local queue with stderr warning when Relay is unreachable",
+             offline_list_r.returncode == 0 and len(offline_items) > 0
+             and "warning:" in offline_list_r.stderr)
+
+        # Incident 12: stale local queue must not prevent muse-room-watch.sh from waking.
+        room_watch_argv = ["bash", str(REPO_ROOT / "hooks" / "muse-room-watch.sh")]
+        seed_r = subprocess.run(
+            [*room_watch_argv, "--seed"],
+            env=client_env(state_b), capture_output=True, text=True, timeout=15,
+        )
+        quiet_r = subprocess.run(
+            room_watch_argv,
+            env=client_env(state_b), capture_output=True, text=True, timeout=15,
+        )
+        stale_msgs = [
+            http_json(
+                "POST", messages_path,
+                {"text": f"stale queue wake {i}", "idempotency_key": f"stale-wake-{i}"},
+                authenticated=False, headers=room_headers,
+            )
+            for i in range(2)
+        ]
+        stale_ids = [reply.get("id") for _, reply in stale_msgs]
+        queue_before_dry = queue_ids()
+        dry_r = subprocess.run(
+            [*room_watch_argv, "--dry-run"],
+            env=client_env(state_b), capture_output=True, text=True, timeout=15,
+        )
+        step("muse-room-watch --dry-run detects live new messages without mutating stale queue",
+             seed_r.returncode == 0 and quiet_r.returncode == 0 and not quiet_r.stdout.strip()
+             and all(st == 200 for st, _ in stale_msgs)
+             and not any(mid in queue_before_dry for mid in stale_ids)
+             and dry_r.returncode == 0 and "would_wake: true" in dry_r.stdout
+             and all(mid in dry_r.stdout for mid in stale_ids)
+             and queue_ids() == queue_before_dry)
+
+        wake_r = subprocess.run(
+            room_watch_argv,
+            env=client_env(state_b), capture_output=True, text=True, timeout=15,
+        )
+        wake_again_r = subprocess.run(
+            room_watch_argv,
+            env=client_env(state_b), capture_output=True, text=True, timeout=15,
+        )
+        step("muse-room-watch syncs live state from stale local queue and wakes once",
+             wake_r.returncode == 0 and wake_r.stdout.split() == ["WAKE", *stale_ids]
+             and all(mid in queue_ids() for mid in stale_ids)
+             and wake_again_r.returncode == 0 and not wake_again_r.stdout.strip())
+
+        # Requirement 3: SIGKILL dead daemon -> muse-daemon-watch.sh auto-restarts
+        # daemon, restores room_joined, cleans up hooks.disabled, and catches up.
+        restart_b_r = run_client(state_b, "daemon", "start")
+        b_ready = bool(restart_b_r.returncode == 0 and wait_for(lambda: daemon_room_joined(state_b), 20))
+        dead_pid = int((state_b / "daemon.pid").read_text().strip()) if b_ready else None
+        if dead_pid is not None:
+            os.kill(dead_pid, signal.SIGKILL)
+            wait_for(lambda: not (
+                json.loads(run_client(state_b, "daemon", "status", "--json").stdout).get("ok")
+            ), 10, interval=0.2)
+        status_kill, after_kill_msg = http_json(
+            "POST", messages_path,
+            {"text": "posted while daemon B dead", "idempotency_key": "after-sigkill"},
+            authenticated=False, headers=room_headers,
+        )
+        after_kill_id = after_kill_msg.get("id")
+        daemon_watch_r = subprocess.run(
+            ["bash", str(REPO_ROOT / "hooks" / "muse-daemon-watch.sh")],
+            env=client_env(state_b), capture_output=True, text=True, timeout=45,
+        )
+        new_pid_text = (state_b / "daemon.pid").read_text().strip() if (state_b / "daemon.pid").exists() else ""
+        new_pid = int(new_pid_text) if new_pid_text.isdigit() else None
+        after_watch_status = json.loads(run_client(state_b, "daemon", "status", "--json").stdout)
+        wake_after_recover_r = subprocess.run(
+            room_watch_argv,
+            env=client_env(state_b), capture_output=True, text=True, timeout=15,
+        )
+        step("muse-daemon-watch auto-restarts SIGKILLed daemon and catches up missed message for wake",
+             b_ready and dead_pid is not None and status_kill == 200
+             and daemon_watch_r.returncode == 0
+             and new_pid is not None and new_pid != dead_pid
+             and after_watch_status.get("connected") is True
+             and after_watch_status.get("room_joined") is True
+             and not (state_b / "hooks.disabled").exists()
+             and wait_queue_contains(state_b, after_kill_id, timeout=10)
+             and wake_after_recover_r.returncode == 0
+             and wake_after_recover_r.stdout.split() == ["WAKE", after_kill_id])
 
         check_hook_cadence(tmp)
         return summary()

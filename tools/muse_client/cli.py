@@ -23,7 +23,17 @@ from .client import (
     RelayError,
     require_relay_url,
 )
-from .daemon import daemon_call, daemon_restart, daemon_start, daemon_status, daemon_stop, run_daemon
+from .daemon import (
+    _last_room,
+    daemon_call,
+    daemon_restart,
+    daemon_start,
+    daemon_status,
+    daemon_stop,
+    fetch_room_list_pages,
+    run_daemon,
+    sync_room_direct,
+)
 from .state import (
     get_state_dir,
     load_root_id,
@@ -58,16 +68,19 @@ async def _direct_login_client(relay_url: str) -> RelayClient:
         await client.close()
         raise
     session = load_session() or {}
+    room_id = session.get("room_id") or session.get("last_room_id") or _last_room(get_state_dir(), session)
     session.update(
         {
             "session_id": result.get("session_id"),
             "account_id": result.get("account_id"),
+            "room_id": room_id,
+            "last_room_id": room_id,
             "relay_url": relay_url,
         }
     )
-    if session.get("room_id"):
+    if room_id:
         try:
-            await client.room_join(session["room_id"])
+            await client.room_join(room_id)
         except RelayError:
             pass
     save_session(session)
@@ -79,7 +92,30 @@ async def _direct_room_op(command: str, **fields) -> dict:
     client = await _direct_login_client(relay_url)
     try:
         session = load_session() or {}
-        room_id = session.get("room_id")
+        room_id = session.get("room_id") or session.get("last_room_id") or _last_room(get_state_dir(), session)
+        if command == "list":
+            if not room_id:
+                raise RelayError("BAD_MESSAGE", "no room joined; run 'room join' first")
+            messages = await fetch_room_list_pages(
+                client,
+                room_id,
+                limit=fields.get("limit", 50),
+                since_seq=fields.get("since_seq"),
+            )
+            return {"ok": True, "source": "direct", "messages": messages}
+        if command == "sync":
+            if not room_id:
+                raise RelayError("BAD_MESSAGE", "no room joined; run 'room join' first")
+            account_id = session.get("account_id")
+            if not account_id:
+                raise RelayError("AUTH_REQUIRED", "no account_id available after login")
+            info = await sync_room_direct(client, account_id, room_id, get_state_dir())
+            return {
+                "ok": True,
+                "source": "direct",
+                **info,
+                "pending_room_messages": len(read_queue()),
+            }
         if command == "post":
             if not room_id:
                 raise RelayError("BAD_MESSAGE", "no room joined; run 'room join' first")
@@ -256,19 +292,100 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     return _fail(f"unknown daemon action: {args.action}", 2)
 
 
+def _local_room_list(limit: int, since_seq: int | None = None) -> list[dict]:
+    messages = read_queue()
+    session = load_session() or {}
+    room_id = session.get("room_id") or session.get("last_room_id")
+    if room_id:
+        in_room = [m for m in messages if m.get("room_id") == room_id]
+        if in_room:
+            messages = in_room
+    if since_seq is not None:
+        messages = [
+            m for m in messages
+            if isinstance(m.get("seq"), int) and m["seq"] > since_seq
+        ]
+    return messages[: max(0, limit)]
+
+
 def cmd_room(args: argparse.Namespace) -> int:
     if args.action == "list":
-        # Local read only; works even when the session is dead (§7.2).
-        messages = read_queue()
-        session = load_session() or {}
-        room_id = session.get("room_id")
-        if room_id:
-            in_room = [m for m in messages if m.get("room_id") == room_id]
-            if in_room:
-                messages = in_room
-        # N OLDEST messages (§4 room_list / §7.2).
-        for msg in messages[: args.limit]:
-            print(json.dumps(msg, ensure_ascii=False))
+        if args.local:
+            messages = _local_room_list(args.limit, args.since_seq)
+        else:
+            messages = None
+            fallback_reason = None
+            req: dict = {"command": "list", "limit": args.limit}
+            if args.since_seq is not None:
+                req["since_seq"] = args.since_seq
+            resp = daemon_call(req)
+            if resp is not None:
+                if resp.get("ok"):
+                    messages = resp.get("messages", [])
+                elif (
+                    resp.get("code") in (None, "APP_OFFLINE")
+                    and "not connected" in (resp.get("error") or "")
+                ):
+                    fallback_reason = resp.get("error")
+                else:
+                    return _fail(
+                        f"{resp.get('code', 'BAD_MESSAGE')}: "
+                        f"{resp.get('error', 'daemon request failed')}"
+                    )
+            else:
+                try:
+                    res = asyncio.run(
+                        _direct_room_op(
+                            "list", limit=args.limit, since_seq=args.since_seq
+                        )
+                    )
+                    messages = res.get("messages", [])
+                except MissingRelayUrlError as exc:
+                    fallback_reason = str(exc)
+                except RelayError as exc:
+                    if exc.code in {"APP_OFFLINE", "AUTH_REQUIRED"}:
+                        fallback_reason = f"{exc.code}: {exc.message}"
+                    else:
+                        return _fail(f"{exc.code}: {exc.message}")
+            if messages is None:
+                print(
+                    f"warning: live room list unavailable ({fallback_reason}); showing local queue",
+                    file=sys.stderr,
+                )
+                messages = _local_room_list(args.limit, args.since_seq)
+        for msg in messages:
+            line = (
+                json.dumps(msg, ensure_ascii=False)
+                .encode("utf-8", errors="replace")
+                .decode("utf-8")
+            )
+            print(line)
+        return 0
+    if args.action == "sync":
+        resp = daemon_call({"command": "sync"})
+        if resp is not None:
+            if not resp.get("ok"):
+                return _fail(
+                    f"{resp.get('code', 'APP_OFFLINE')}: "
+                    f"{resp.get('error', 'daemon sync failed')}"
+                )
+            res = resp
+        else:
+            try:
+                require_relay_url()
+                res = asyncio.run(_direct_room_op("sync"))
+            except MissingRelayUrlError as exc:
+                return _fail(str(exc), 2)
+            except RelayError as exc:
+                return _fail(f"{exc.code}: {exc.message}")
+        if args.json:
+            print(json.dumps(res))
+        else:
+            print(
+                f"synced {res.get('synced', 0)} message(s) "
+                f"(cursor={res.get('cursor', 0)}, last_seq={res.get('last_seq', 0)}, "
+                f"source={res.get('source', 'unknown')})"
+            )
         return 0
     try:
         require_relay_url()
@@ -428,7 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_daemon.add_argument("--json", action="store_true")
     p_daemon.set_defaults(func=cmd_daemon)
 
-    p_room = sub.add_parser("room", help="room post|reply|list|create|join|invite")
+    p_room = sub.add_parser("room", help="room post|reply|list|sync|create|join|invite")
     room_sub = p_room.add_subparsers(dest="action", required=True)
     p_post = room_sub.add_parser("post", help="post a message to the joined room")
     p_post.add_argument("--text", required=True)
@@ -436,9 +553,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_reply.add_argument("--id", required=True, dest="id")
     p_reply.add_argument("--text", required=True)
     p_list = room_sub.add_parser(
-        "list", help="list N OLDEST messages from the local queue"
+        "list",
+        help="list live room messages (including own) via daemon/Relay, falling back to local queue if offline",
     )
     p_list.add_argument("--limit", type=int, default=50)
+    p_list.add_argument("--since-seq", type=int, default=None)
+    p_list.add_argument(
+        "--local",
+        action="store_true",
+        help="read local room-queue.jsonl only without contacting daemon or Relay",
+    )
+    p_sync = room_sub.add_parser(
+        "sync",
+        help="sync missed room messages by seq into room-queue.jsonl",
+    )
+    p_sync.add_argument("--json", action="store_true")
     p_create = room_sub.add_parser("create", help="create a room")
     p_create.add_argument("--name", required=False, default=None)
     p_join = room_sub.add_parser("join", help="join a room")

@@ -216,8 +216,9 @@ concatenate, verify SHA-256 client-side.
   Never print the token; never write it to a plain file.
 - `session.json` — `{session_id, account_id, room_id, relay_url}`.
 - `room-queue.jsonl` — one JSON message per line, appended by the daemon
-  in room sequence order for both live and missed messages NOT authored
-  by self. `room list` reads this file even while offline.
+  (or `room sync`) in room sequence order for both live and missed
+  messages NOT authored by self. `room list` falls back to this file
+  when offline (or with `--local`).
 - `room-cursors.json` — the last locally delivered sequence per account
   and room. The daemon advances it only after writing the queue page.
   Browser acknowledgments do not advance this local cursor.
@@ -242,7 +243,14 @@ concatenate, verify SHA-256 client-side.
 - `room post --text <t>` — via daemon; prints `post_id`.
 - `room reply --id <msg> --text <t>` — via daemon; IDs outside the
   retained history fail with `BAD_MESSAGE`.
-- `room list --limit N` — reads `room-queue.jsonl`; returns N OLDEST.
+- `room list --limit N [--since-seq S] [--local]` — fetches live room
+  history (including own messages) via the daemon (or direct WS if the
+  daemon is down), returning N OLDEST retained messages (or messages
+  with `seq > S`). Falls back to `room-queue.jsonl` with a stderr
+  warning when offline; pass `--local` to read the local queue only.
+- `room sync [--json]` — syncs missed foreign messages by `seq` into
+  `room-queue.jsonl` and advances `room-cursors.json` via the daemon
+  (or direct WS if the daemon is down).
 - `room create --name <n>` / `room join --room-id <id>` /
   `room invite --room-id <id> --account-id <id>` — via daemon (or direct
   WS if daemon is down; prefer daemon).
@@ -263,9 +271,12 @@ concatenate, verify SHA-256 client-side.
 ## 12. Hooks
 
 - `hooks/muse-room-watch.sh` — poll every 5s (a loop or a cron/scheduler
-  entry calling it). Reads the queue file, computes new message IDs not
-  authored by self, updates the seen-state JSON file with the FIXED
-  formula (keep time order, NO `unique`):
+  entry calling it). When `MUSE_UM_RELAY_URL` and `account.token` exist,
+  runs `room sync` (or live `room list` under `--dry-run`) before
+  scanning `room-queue.jsonl` so a stale local queue cannot suppress
+  wake-ups. Computes new message IDs not authored by self, updates the
+  seen-state JSON file with the FIXED formula (keep time order, NO
+  `unique`):
   `($seen + ($ids | map(select(. as $id | $seen | index($id) | not)))) | .[-200:]`
   The script MUST contain a comment warning never to replace this with
   `unique` (jq `unique` sorts alphabetically and drops low hex IDs,
