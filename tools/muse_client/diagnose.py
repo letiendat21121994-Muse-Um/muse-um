@@ -201,7 +201,7 @@ def check_config(report: Report, url: str | None) -> Target | None:
         ws_url = relay_url_to_ws(url)
         uri = parse_uri(ws_url)
     except Exception as exc:  # noqa: BLE001 - any parse error is a config error
-        report.add("config", FAIL, f"invalid {RELAY_URL_ENV}: {exc}",
+        report.add("config", FAIL, f"invalid {RELAY_URL_ENV} ({type(exc).__name__})",
                    "the URL must be http(s):// or ws(s):// with a host",
                    f"export {RELAY_URL_ENV}=http://<relay-tailscale-ip>:8000")
         return None
@@ -288,7 +288,8 @@ def open_path(report: Report, target: Target, timeout: float) -> socket.socket |
         try:
             proxy = parse_proxy(target.proxy)
         except Exception as exc:  # noqa: BLE001
-            report.add("proxy", FAIL, f"invalid proxy URL from {target.proxy_source}: {exc}",
+            report.add("proxy", FAIL, f"invalid proxy URL from {target.proxy_source} "
+                       f"({type(exc).__name__})",
                        "the proxy setting cannot be parsed",
                        f"fix or unset {PROXY_ENV} / HTTP(S)_PROXY / ALL_PROXY")
             return None
