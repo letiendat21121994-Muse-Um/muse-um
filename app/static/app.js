@@ -76,6 +76,7 @@ function renderMessage(message, replyContext, search = false) {
     li.append(quote);
   }
   const button = document.createElement("button");
+  button.type = "button";
   button.textContent = "Trả lời";
   button.onclick = () => reply(message);
   li.append(text, button);

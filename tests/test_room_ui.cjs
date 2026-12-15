@@ -65,6 +65,7 @@ test("room search does not acknowledge history and a Relay outage makes presence
   vm.runInContext(fs.readFileSync(require.resolve("../app/static/app.js"), "utf8"), context);
   await vm.runInContext('room = "room"; searchMessages("match")', context);
   assert.equal(get("search-results").items[0].items[1].textContent, "<b>match</b>");
+  assert.equal(get("search-results").items[0].items[2].type, "button");
   assert.deepEqual(calls, [["/api/rooms/room/search", '{"query":"match"}']]);
   assert.equal(vm.runInContext("loadedSequences.size", context), 0);
 
