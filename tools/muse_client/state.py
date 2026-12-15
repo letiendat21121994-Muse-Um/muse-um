@@ -120,7 +120,9 @@ def append_queue(message: dict, state_dir: Path | None = None) -> None:
                 break
             end = chunk_start
         fh.truncate(end)
-        fh.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
+        fh.write((json.dumps(message, ensure_ascii=False) + "\n").encode(
+            "utf-8", errors="replace"
+        ))
         fh.flush()
         os.fsync(fh.fileno())
 

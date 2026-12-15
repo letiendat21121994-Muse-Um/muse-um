@@ -1549,8 +1549,9 @@ print(json.dumps(checks))
         stopped = run_client(state_b, "daemon", "stop")
         prior = queue_ids()
         missed = [http_json("POST", messages_path,
-                            {"text": f"offline assignment {i}", "idempotency_key": f"offline-{i}"},
-                            authenticated=False, headers=room_headers) for i in range(2)]
+                            {"text": text, "idempotency_key": f"offline-{i}"},
+                            authenticated=False, headers=room_headers)
+                  for i, text in enumerate(("offline assignment \ud800", "offline assignment 2"))]
         missed_ids = [reply.get("id") for _, reply in missed]
         step("two assignments reach the Relay while absent from the stopped daemon's queue",
              stopped.returncode == 0 and all(status == 200 for status, _ in missed)
@@ -1564,6 +1565,8 @@ print(json.dumps(checks))
         step("rejoined daemon delivers both offline assignments exactly once in seq order",
              started.returncode == 0 and bool(wait_for(lambda: daemon_room_joined(state_b), 20))
              and queue_ids() == prior + missed_ids)
+        step("malformed Unicode does not prevent reading the replayed queue from the CLI",
+             run_client(state_b, "room", "list", "--limit", "100").returncode == 0)
         restarted = run_client(state_b, "daemon", "restart", "--timeout", "20")
         step("daemon restart does not enqueue previously delivered assignments again",
              restarted.returncode == 0 and queue_ids() == prior + missed_ids)
