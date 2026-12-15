@@ -396,10 +396,11 @@ def check_tls(report: Report, target: Target, sock: socket.socket, timeout: floa
 
 def _speaks_plain_http(target: Target, timeout: float) -> bool:
     """A plain-HTTP Relay waits silently on a TLS ClientHello; probe it in clear text."""
-    if target.proxy:
+    probe = open_path(Report(), target, timeout)
+    if probe is None:
         return False
     try:
-        with _connect(target.host, target.port, timeout) as probe:
+        with probe:
             probe.sendall(f"GET /health HTTP/1.0\r\nHost: {target.host}\r\n\r\n".encode())
             return _recv_until(probe, b"\r\n", timeout).startswith(b"HTTP/")
     except (OSError, ssl.SSLError):
