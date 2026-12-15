@@ -24,6 +24,7 @@ from .client import (
     require_relay_url,
 )
 from .daemon import (
+    ROOM_SYNC_PAGE_SIZE,
     _last_room,
     daemon_call,
     daemon_restart,
@@ -308,6 +309,53 @@ def _local_room_list(limit: int, since_seq: int | None = None) -> list[dict]:
     return messages[: max(0, limit)]
 
 
+def _daemon_room_list(
+    limit: int, since_seq: int | None = None, *, sync: bool = True
+) -> tuple[list[dict] | None, dict | None]:
+    """Fetch live room history from daemon in bounded IPC pages.
+
+    Returns ``(messages, error_resp)``. ``(None, None)`` means the daemon
+    socket was unreachable.
+    """
+    if limit < 0:
+        return None, {"ok": False, "code": "BAD_MESSAGE", "error": "limit must be a non-negative integer"}
+    messages: list[dict] = []
+    cursor = 0 if since_seq is None else since_seq
+    remaining = limit
+    first_page = True
+    while remaining > 0 or first_page:
+        page_limit = min(remaining, ROOM_SYNC_PAGE_SIZE) if remaining > 0 else 0
+        resp = daemon_call(
+            {
+                "command": "list",
+                "limit": page_limit,
+                "since_seq": cursor,
+                "sync": sync and first_page,
+            }
+        )
+        if resp is None:
+            if first_page:
+                return None, None
+            return None, {"ok": False, "code": "APP_OFFLINE", "error": "daemon is not connected to the Relay"}
+        if not resp.get("ok"):
+            return None, resp
+        first_page = False
+        batch = resp.get("messages") or []
+        messages.extend(batch)
+        next_seq = resp.get("next_seq", cursor)
+        last_seq = resp.get("last_seq")
+        remaining -= len(batch)
+        if (
+            remaining <= 0
+            or not batch
+            or next_seq == cursor
+            or (last_seq is not None and next_seq >= last_seq)
+        ):
+            break
+        cursor = next_seq
+    return messages, None
+
+
 def cmd_room(args: argparse.Namespace) -> int:
     if args.action == "list":
         if args.local:
@@ -315,22 +363,21 @@ def cmd_room(args: argparse.Namespace) -> int:
         else:
             messages = None
             fallback_reason = None
-            req: dict = {"command": "list", "limit": args.limit}
-            if args.since_seq is not None:
-                req["since_seq"] = args.since_seq
-            resp = daemon_call(req)
-            if resp is not None:
-                if resp.get("ok"):
-                    messages = resp.get("messages", [])
-                elif (
-                    resp.get("code") in (None, "APP_OFFLINE")
-                    and "not connected" in (resp.get("error") or "")
+            daemon_msgs, err_resp = _daemon_room_list(
+                args.limit, args.since_seq, sync=True
+            )
+            if daemon_msgs is not None:
+                messages = daemon_msgs
+            elif err_resp is not None:
+                if (
+                    err_resp.get("code") in (None, "APP_OFFLINE")
+                    and "not connected" in (err_resp.get("error") or "")
                 ):
-                    fallback_reason = resp.get("error")
+                    fallback_reason = err_resp.get("error")
                 else:
                     return _fail(
-                        f"{resp.get('code', 'BAD_MESSAGE')}: "
-                        f"{resp.get('error', 'daemon request failed')}"
+                        f"{err_resp.get('code', 'BAD_MESSAGE')}: "
+                        f"{err_resp.get('error', 'daemon request failed')}"
                     )
             else:
                 try:

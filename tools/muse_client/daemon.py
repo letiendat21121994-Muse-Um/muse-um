@@ -389,15 +389,25 @@ class Daemon:
                 room_id = req.get("room_id") or self.room_id
                 if not room_id:
                     return {"ok": False, "error": "no room joined"}
-                if room_id == self.room_id:
+                if room_id == self.room_id and req.get("sync", True):
                     await self._sync_room(room_id)
                     self.write_status()
                 limit = req.get("limit", 50)
+                if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+                    return {"ok": False, "code": "BAD_MESSAGE", "error": "limit must be a non-negative integer"}
                 since_seq = req.get("since_seq")
-                messages = await fetch_room_list_pages(
-                    self.client, room_id, limit=limit, since_seq=since_seq
-                )
-                return {"ok": True, "source": "daemon", "messages": messages}
+                cursor = 0 if since_seq is None else since_seq
+                if limit == 0:
+                    return {"ok": True, "source": "daemon", "messages": [], "next_seq": cursor, "last_seq": cursor}
+                page_limit = min(limit, ROOM_SYNC_PAGE_SIZE)
+                page = await self.client.room_list(room_id, limit=page_limit, since_seq=cursor)
+                return {
+                    "ok": True,
+                    "source": "daemon",
+                    "messages": list(page.get("messages") or []),
+                    "next_seq": page.get("next_seq", cursor),
+                    "last_seq": page.get("last_seq"),
+                }
             if command == "post":
                 if not self.room_id:
                     return {"ok": False, "error": "no room joined"}
@@ -509,18 +519,15 @@ async def fetch_room_list_pages(
     limit: int = 50,
     since_seq: int | None = None,
 ) -> list[dict]:
-    """Fetch live room history from Relay, paginating when since_seq is used."""
-    if since_seq is None:
-        res = await client.room_list(room_id, limit=limit)
-        return list(res.get("messages") or [])
+    """Fetch live room history from Relay in bounded pages."""
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
         raise RelayError("BAD_MESSAGE", "limit must be a non-negative integer")
     messages: list[dict] = []
-    cursor = since_seq
+    cursor = 0 if since_seq is None else since_seq
     remaining = limit
     while remaining > 0:
         page = await client.room_list(
-            room_id, limit=min(remaining, 100), since_seq=cursor
+            room_id, limit=min(remaining, ROOM_SYNC_PAGE_SIZE), since_seq=cursor
         )
         batch = list(page.get("messages") or [])
         messages.extend(batch)
