@@ -19,6 +19,7 @@ report into a room or chat.
 from __future__ import annotations
 
 import asyncio
+import base64
 import errno
 import ipaddress
 import json
@@ -307,8 +308,12 @@ def open_path(report: Report, target: Target, timeout: float) -> socket.socket |
         try:
             if proxy.scheme == "https":
                 sock = ssl.create_default_context().wrap_socket(sock, server_hostname=proxy.host)
-            request = (f"CONNECT {target.host}:{target.port} HTTP/1.1\r\n"
-                       f"Host: {target.host}:{target.port}\r\n\r\n").encode()
+            host = f"[{target.host}]" if ":" in target.host else target.host
+            headers = f"CONNECT {host}:{target.port} HTTP/1.1\r\nHost: {host}:{target.port}\r\n"
+            if proxy.username is not None:
+                credentials = f"{proxy.username}:{proxy.password or ''}".encode()
+                headers += f"Proxy-Authorization: Basic {base64.b64encode(credentials).decode()}\r\n"
+            request = (headers + "\r\n").encode()
             sock.sendall(request)
             head = _recv_until(sock, b"\r\n\r\n", timeout)
         except (OSError, ssl.SSLError) as exc:
