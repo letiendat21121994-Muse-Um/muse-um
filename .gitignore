@@ -6,6 +6,8 @@ __pycache__/
 venv/
 *.egg-info/
 .pytest_cache/
+/.coverage.e2e*
+/coverage-e2e.json
 
 # muse-um runtime state — never commit (tokens, sessions, root ids)
 session.json
