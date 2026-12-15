@@ -1,0 +1,185 @@
+import builtins
+import ipaddress
+import json
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from relay import host_status
+from tools import windows_host as host
+
+
+class HostTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="Muse host with spaces ")
+        self.addCleanup(directory.cleanup)
+        self.repo = Path(directory.name)
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in host.CONFIG_FIELDS:
+            os.environ.pop(name, None)
+        self.config = {
+            "RELAY_HOST": str(host.TAILSCALE_IPV4.network_address + 2),
+            "RELAY_PANEL_KEY": secrets.token_urlsafe(32),
+        }
+
+    def read(self):
+        (self.repo / "windows-host.json").write_text(json.dumps(self.config), encoding="utf-8")
+        return host.HostConfig.read(self.repo)
+
+    def test_missing_venv_and_websockets_have_actionable_errors(self):
+        with patch.object(sys, "prefix", sys.base_prefix):
+            with self.assertRaisesRegex(host.PreflightError, r"\.venv.*Register"):
+                host.check_runtime()
+
+        real_import = builtins.__import__
+
+        def missing_websockets(name, *args, **kwargs):
+            if name == "websockets":
+                raise ModuleNotFoundError(name=name)
+            return real_import(name, *args, **kwargs)
+
+        with patch.object(builtins, "__import__", side_effect=missing_websockets):
+            with self.assertRaisesRegex(host.PreflightError, "Cannot import websockets.*requirements.txt"):
+                host.check_runtime()
+
+    def test_missing_malformed_and_unsafe_config(self):
+        with self.assertRaisesRegex(host.PreflightError, "Missing windows-host.json"):
+            host.HostConfig.read(self.repo)
+        (self.repo / "windows-host.json").write_text("{invalid", encoding="utf-8")
+        with self.assertRaisesRegex(host.PreflightError, "Invalid JSON"):
+            host.HostConfig.read(self.repo)
+        self.config["RELAY_HOST"] = "0.0.0.0"
+        with self.assertRaisesRegex(host.PreflightError, "Tailscale IPv4"):
+            self.read()
+
+    def test_loopback_url_and_wrong_port_fail_before_panel_starts(self):
+        for url in ("http://127.0.0.1:8000", f"http://{self.config['RELAY_HOST']}:8001"):
+            with self.subTest(url=url), self.assertRaisesRegex(host.PreflightError, "does not match Relay bind"):
+                self.config["MUSE_UM_RELAY_URL"] = url
+                self.read()
+
+    def test_panel_hostname_must_resolve_to_relay_bind(self):
+        self.config["MUSE_UM_RELAY_URL"] = "WS://host.example.invalid:8000"
+        config = self.read()
+        self.assertEqual(config.env["MUSE_UM_RELAY_URL"], "ws://host.example.invalid:8000")
+        wrong = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 8000))
+        with patch.object(socket, "getaddrinfo", return_value=[wrong]):
+            with self.assertRaisesRegex(host.PreflightError, "DNS does not point to RELAY_HOST"):
+                config.check_target()
+        right = (*wrong[:4], (config.address, config.port))
+        with patch.object(socket, "getaddrinfo", return_value=[right]):
+            config.check_target()
+        self.assertEqual(config.env["MUSE_UM_PANEL_CONNECT_HOST"], config.address)
+
+    def test_bad_url_does_not_echo_credentials(self):
+        credential = secrets.token_urlsafe(32)
+        self.config["MUSE_UM_RELAY_URL"] = f"http://user:{credential}@host.example.invalid:8000"
+        with self.assertRaises(host.PreflightError) as exc:
+            self.read()
+        self.assertTrue("without credentials" in str(exc.exception)
+                        and credential not in str(exc.exception))
+
+    def test_retry_backoff_alerts_once_and_resets_on_recovery(self):
+        self.config["WATCHDOG_ALERT_SECONDS"] = 3
+        config = self.read()
+        service = host.Component()
+        with patch.object(host, "_start", side_effect=host.PreflightError("not ready")) as start:
+            with self.assertLogs(host.LOG, "INFO") as log:
+                for now in range(8):
+                    status = service.advance(config, "relay", now, False, True, "not ready")
+                    self.assertEqual(status["alert"], now >= 3)
+                self.assertEqual(start.call_count, 4)
+                self.assertEqual(service.next_attempt, 15)
+                service.advance(config, "relay", 16, True, True, "")
+                service.advance(config, "relay", 17, False, True, "not ready")
+                self.assertEqual(service.next_attempt, 18)
+        self.assertEqual(sum("ALERT relay" in line for line in log.output), 1)
+        self.assertTrue(any("RECOVERY relay" in line for line in log.output))
+
+    def test_real_relay_and_panel_recover_from_process_death(self):
+        with socket.socket() as free_port:
+            free_port.bind(("127.0.0.1", 0))
+            port = free_port.getsockname()[1]
+        self.config.update(RELAY_HOST="127.0.0.1", RELAY_PORT=port, WATCHDOG_ALERT_SECONDS=1)
+        os.environ["PYTHONPATH"] = str(host.REPO)
+        with patch.object(host, "TAILSCALE_IPV4", ipaddress.ip_network("127.0.0.0/8")):
+            config = self.read()
+        watchdog = host.Watchdog(config)
+        self.addCleanup(lambda: host._stop(watchdog.relay.process))
+        self.addCleanup(lambda: host._stop(watchdog.panel.process))
+
+        def wait_for(predicate):
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if predicate(watchdog.tick()):
+                    return
+                time.sleep(0.1)
+            self.fail("Watchdog did not reach expected status; inspect service logs.")
+
+        def online(status):
+            return all(component["online"] for component in status.values())
+
+        wait_for(online)
+        relay = watchdog.relay.process
+        panel = watchdog.panel.process
+        relay.kill()
+        relay.wait(timeout=5)
+        # Keep Relay down for longer than the alert threshold, as when its bind is unavailable after boot.
+        with self.assertLogs(host.LOG, "INFO") as log:
+            with patch.object(host.HostConfig, "check_bind", side_effect=host.PreflightError("bind unavailable")):
+                wait_for(lambda status: status["relay"]["alert"] and status["panel"]["alert"])
+            local = json.loads(Path(config.env["MUSE_UM_HOST_STATUS_FILE"]).read_text(encoding="utf-8"))
+            self.assertTrue(local["relay"]["alert"])
+            self.assertTrue(local["panel"]["alert"])
+            wait_for(online)
+        self.assertIsNot(watchdog.relay.process, relay)
+        self.assertIs(watchdog.panel.process, panel)
+        self.assertTrue(any("ALERT relay" in line for line in log.output))
+        self.assertTrue(any("RECOVERY relay" in line for line in log.output))
+        self.assertFalse(config.health()["host_watchdog"]["relay"]["alert"])
+        panel.kill()
+        panel.wait(timeout=5)
+        wait_for(online)
+        self.assertIsNot(watchdog.panel.process, panel)
+        old_relay, old_panel = watchdog.relay.process, watchdog.panel.process
+        host._stop(old_panel)
+        host._stop(old_relay)
+        watchdog = host.Watchdog(config)
+        wait_for(online)
+        self.assertIsNot(watchdog.relay.process, old_relay)
+        self.assertIsNot(watchdog.panel.process, old_panel)
+
+    def test_stale_status_is_not_advertised(self):
+        path = self.repo / "status.json"
+        with patch.object(host_status.time, "time", return_value=100):
+            host_status.write_status(path, {
+                name: {"online": False, "alert": True, "down_seconds": 9}
+                for name in ("relay", "panel")
+            })
+        with patch.dict(os.environ, MUSE_UM_HOST_STATUS_FILE=str(path)):
+            with patch.object(host_status.time, "time", return_value=110):
+                self.assertTrue(host_status.read_status()["relay"]["alert"])
+            with patch.object(host_status.time, "time", return_value=131):
+                self.assertIsNone(host_status.read_status())
+
+    @unittest.skipUnless(sys.platform == "win32", "Requires Windows cmd.exe and PowerShell")
+    def test_batch_path_with_spaces_and_missing_venv(self):
+        for script in ("windows-autostart.bat", "windows-autostart.ps1"):
+            shutil.copyfile(host.REPO / script, self.repo / script)
+        result = subprocess.run(
+            'cmd.exe /d /c ""' + str(self.repo / "windows-autostart.bat") + '" -Mode Check"',
+            cwd=self.repo.parent, capture_output=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 2)
+        log = (self.repo / "windows-launcher.log").read_text(encoding="utf-8-sig")
+        self.assertIn("Missing .venv", log)

@@ -66,7 +66,7 @@ trả kết quả về cho Muse A.
    Xem thêm mục 3.
 2. **Python 3.12:** cài Python 3.12 trên máy host.
 3. **Lấy repo muse-um** về máy host (ví dụ `D:\Games\muse-um\muse-um\`).
-4. **Relay:** cài [Windows auto-start](QUICKSTART.md#windows-host-tự-chạy-relay--panel-khi-đăng-nhập)
+4. **Relay:** cài [Windows auto-start](QUICKSTART.md#windows-host-tự-chạy-relay--panel-khi-khởi-động)
    cho Relay + Panel trên cổng **8000** (xem mục 2.3 về bind address).
    Kiểm tra: mở `http://<IP-Tailscale-host>:8000/health` trên trình duyệt —
    phải trả về 200 OK.

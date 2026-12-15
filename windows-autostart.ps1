@@ -1,63 +1,98 @@
 param(
-    [ValidateSet('Register', 'Relay', 'Panel')]
+    [ValidateSet('Register', 'Check', 'Watchdog', 'Relay', 'Panel')]
     [string]$Mode = 'Register'
 )
 
 $ErrorActionPreference = 'Stop'
 $Repo = $PSScriptRoot
 $Python = Join-Path $Repo '.venv\Scripts\python.exe'
-if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
-    throw 'Create the Windows .venv and install requirements first (see QUICKSTART.md).'
+$LauncherLog = Join-Path $Repo 'windows-launcher.log'
+
+function Write-Launcher([string]$Message) {
+    Add-Content -LiteralPath $LauncherLog -Encoding UTF8 -Value ("[{0:u}] [{1}] {2}" -f (Get-Date), $Mode, $Message)
+    Write-Output $Message
 }
 
-$Config = Get-Content -LiteralPath (Join-Path $Repo 'windows-host.json') -Encoding UTF8 -Raw | ConvertFrom-Json
-$Address = $null
-if ($Config.RELAY_HOST -notmatch '^100\.\d{1,3}\.\d{1,3}\.\d{1,3}$' -or
-    -not [System.Net.IPAddress]::TryParse($Config.RELAY_HOST, [ref]$Address) -or
-    $Address.ToString() -ne $Config.RELAY_HOST -or
-    $Address.GetAddressBytes()[1] -lt 64 -or $Address.GetAddressBytes()[1] -gt 127) {
-    throw 'Set RELAY_HOST in windows-host.json to the host Tailscale IPv4 address (tailscale ip -4).'
-}
-$Port = 8000
-if ($null -ne $Config.RELAY_PORT -and
-    (-not [int]::TryParse($Config.RELAY_PORT, [ref]$Port) -or $Port -lt 1 -or $Port -gt 65535)) {
-    throw 'RELAY_PORT must be an integer from 1 to 65535.'
-}
-
-if ($Mode -eq 'Register') {
-    $User = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $User
-    $Principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
-    $Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
-        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan) `
-        -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 255
-    foreach ($Component in 'Relay', 'Panel') {
-        $Action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') `
-            -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}" -Mode {1}' -f $PSCommandPath, $Component) `
-            -WorkingDirectory $Repo
-        Register-ScheduledTask -TaskName "Muse-UM $Component" -Action $Action -Trigger $Trigger `
-            -Principal $Principal -Settings $Settings -Force | Out-Null
+function Invoke-Python([string]$Executable, [string[]]$Arguments, [switch]$Quiet) {
+    $ErrorActionPreference = 'Continue'
+    if ($Quiet) {
+        & $Executable @Arguments 2>&1 | Out-Null
+    } else {
+        & $Executable @Arguments 2>&1 | Out-File -LiteralPath $LauncherLog -Encoding UTF8 -Append
     }
-    Write-Output 'Registered Muse-UM Relay and Muse-UM Panel for the next logon.'
+    return $LASTEXITCODE
+}
+
+try {
+    Write-Launcher 'Starting Windows host launcher.'
+    Set-Location -LiteralPath $Repo
+    if ($Mode -eq 'Register') {
+        $Identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $Principal = [System.Security.Principal.WindowsPrincipal]::new($Identity)
+        if (-not $Principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Run Register in an elevated Windows PowerShell as the host account.'
+        }
+        if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
+            $Bootstrap = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue
+            $Prefix = @('-3')
+            if (-not $Bootstrap) {
+                $Bootstrap = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue
+                $Prefix = @()
+            }
+            if (-not $Bootstrap -or (Invoke-Python $Bootstrap.Source ($Prefix + @('-c', 'import sys; sys.exit(sys.version_info < (3, 12))'))) -ne 0) {
+                throw 'Python 3.12+ not found. Install Python with the Windows launcher or add it to PATH.'
+            }
+            Write-Launcher 'Creating .venv.'
+            if ((Invoke-Python $Bootstrap.Source ($Prefix + @('-m', 'venv', '.venv'))) -ne 0) {
+                throw 'Cannot create .venv; check directory permissions and the Python installation.'
+            }
+        }
+        if ((Invoke-Python $Python @('-c', 'import sys; sys.exit(sys.version_info < (3, 12))')) -ne 0) {
+            throw 'The repo .venv cannot run Python 3.12+; move the broken .venv aside and run Register again.'
+        }
+        Write-Launcher 'Installing or verifying requirements.txt.'
+        if ((Invoke-Python $Python @('-m', 'pip', '--quiet', '--disable-pip-version-check', 'install', '-r', 'requirements.txt') -Quiet) -ne 0) {
+            throw 'Could not install requirements.txt; check package access and .venv permissions, then rerun Register.'
+        }
+    }
+    if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
+        throw 'Missing .venv\Scripts\python.exe; run the Windows launcher in Register mode.'
+    }
+    $ActionMode = $Mode.ToLowerInvariant()
+    if ($Mode -eq 'Register') { $ActionMode = 'check' }
+    $Result = Invoke-Python $Python @('-u', '-m', 'tools.windows_host', $ActionMode)
+    if ($Result -ne 0) {
+        Write-Launcher "Host ${ActionMode} failed (exit $Result); inspect the log above."
+        exit $Result
+    }
+
+    if ($Mode -eq 'Register') {
+        $Trigger = New-ScheduledTaskTrigger -AtStartup
+        $TaskPrincipal = New-ScheduledTaskPrincipal -UserId $Identity.Name -LogonType S4U -RunLevel Limited
+        $TaskSettings = @{
+            StartWhenAvailable = $true
+            MultipleInstances = 'IgnoreNew'
+            AllowStartIfOnBatteries = $true
+            DontStopIfGoingOnBatteries = $true
+            ExecutionTimeLimit = (New-TimeSpan)
+            RestartInterval = (New-TimeSpan -Minutes 1)
+            RestartCount = 255
+        }
+        $Settings = New-ScheduledTaskSettingsSet @TaskSettings
+        $Action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}" -Mode Watchdog' -f $PSCommandPath) -WorkingDirectory $Repo
+        Register-ScheduledTask -TaskName 'Muse-UM Watchdog' -Action $Action -Trigger $Trigger -Principal $TaskPrincipal -Settings $Settings -Force | Out-Null
+        foreach ($Component in 'Relay', 'Panel') {
+            $OldTask = Get-ScheduledTask -TaskName "Muse-UM $Component" -ErrorAction SilentlyContinue
+            if ($OldTask) {
+                Disable-ScheduledTask -InputObject $OldTask | Out-Null
+                Stop-ScheduledTask -InputObject $OldTask
+            }
+        }
+        Start-ScheduledTask -TaskName 'Muse-UM Watchdog'
+        Write-Launcher 'Registered and started Muse-UM Watchdog (runs at Windows boot without logon).'
+    }
     exit 0
+} catch {
+    try { Write-Launcher $_.Exception.Message } catch { [Console]::Error.WriteLine('Cannot write windows-launcher.log; check repo permissions.') }
+    exit 2
 }
-
-Set-Location -LiteralPath $Repo
-$env:RELAY_HOST = $Address.ToString()
-$env:RELAY_PORT = [string]$Port
-$env:RELAY_ALLOW_PUBLIC_BIND = '0'
-$env:MUSE_UM_RELAY_URL = 'http://{0}:{1}' -f $env:RELAY_HOST, $Port
-if ($Config.MUSE_UM_RELAY_URL) { $env:MUSE_UM_RELAY_URL = $Config.MUSE_UM_RELAY_URL }
-$env:NO_PROXY = "$env:NO_PROXY,$env:RELAY_HOST".TrimStart(',')
-if ($Config.RELAY_STATE_FILE) { $env:RELAY_STATE_FILE = $Config.RELAY_STATE_FILE }
-if ($Config.RELAY_HISTORY_LIMIT) { $env:RELAY_HISTORY_LIMIT = $Config.RELAY_HISTORY_LIMIT }
-foreach ($Name in 'RELAY_WEB_ORIGIN', 'RELAY_WEB_ALLOW_HTTP', 'RELAY_PANEL_KEY', 'RELAY_INVOKE_KEY', 'RELAY_TLS_CERT', 'RELAY_TLS_KEY') {
-    if ($Config.$Name) { [Environment]::SetEnvironmentVariable($Name, [string]$Config.$Name, 'Process') }
-}
-if ($Config.MUSE_UM_ROOT_DIR) { $env:MUSE_UM_ROOT_DIR = $Config.MUSE_UM_ROOT_DIR }
-
-$Module = if ($Mode -eq 'Relay') { 'relay.main' } else { 'app.panel' }
-$LogFile = Join-Path $Repo ("windows-" + $Mode.ToLowerInvariant() + ".log")
-$ErrorActionPreference = 'Continue'
-& $Python -u -m $Module >> $LogFile 2>&1
-exit $LASTEXITCODE

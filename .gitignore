@@ -29,6 +29,8 @@ relay-state.json.v1.bak
 .env
 .env.*
 windows-host.json
+windows-watchdog-status.json
+windows-watchdog-status.tmp
 
 # OS / editor
 .DS_Store
