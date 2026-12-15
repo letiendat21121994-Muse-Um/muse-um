@@ -127,6 +127,9 @@ and rejoins its saved room automatically once the Panel is online.
 ### Windows service groundwork (manual setup)
 
 Windows uses a named pipe per state directory instead of a Unix socket.
+Run the CLI under the same Windows account as its daemon (including when
+using the service): the CLI verifies the pipe owner's SID before sending
+requests.
 Install dependencies with `python -m pip install -r requirements.txt`
 (includes pywin32 on Windows), then in an elevated terminal run:
 

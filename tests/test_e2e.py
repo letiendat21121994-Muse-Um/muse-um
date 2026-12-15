@@ -1215,6 +1215,11 @@ print(json.dumps(checks))
         step("winservice imports on Linux without pywin32", checks.get("service_import", False), detail)
         step("IPC newline framing: no half-close, large request, invalid/empty JSON, cleanup",
              checks.get("framing", False), detail)
+        check = subprocess.run(
+            [PY, "-m", "unittest", "discover", "-s", "tests", "-p", "test_winpipe.py"],
+            cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15)
+        step("Windows IPC security: restrictive DACL and peer verification before writes",
+             check.returncode == 0, tail(check.stdout + check.stderr))
 
         # --- 14. /health again at the end -----------------------------------
         code_http, health = http_json("GET", "/health")

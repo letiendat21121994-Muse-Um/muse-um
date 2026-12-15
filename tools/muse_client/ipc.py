@@ -21,13 +21,16 @@ def endpoint(state_dir: Path) -> str:
 
 
 async def start_server(handler, state_dir: Path):
-    loop = asyncio.get_running_loop()
     if sys.platform == "win32":
+        from . import winpipe
+
+        loop = asyncio.get_running_loop()
+
         def protocol_factory():
             reader = asyncio.StreamReader(limit=STREAM_LIMIT, loop=loop)
             return asyncio.StreamReaderProtocol(reader, handler, loop=loop)
 
-        return await loop.start_serving_pipe(protocol_factory, endpoint(state_dir))
+        return winpipe.PipeServer(loop, protocol_factory, endpoint(state_dir))
     path = state_dir / DAEMON_SOCK_FILE
     path.unlink(missing_ok=True)
     return await asyncio.start_unix_server(handler, path=str(path), limit=STREAM_LIMIT)
@@ -37,10 +40,12 @@ async def open_connection(state_dir: Path, timeout: float):
     async def connect():
         if sys.platform != "win32":
             return await asyncio.open_unix_connection(endpoint(state_dir), limit=STREAM_LIMIT)
+        from . import winpipe
+
         loop = asyncio.get_running_loop()
         reader = asyncio.StreamReader(limit=STREAM_LIMIT, loop=loop)
         protocol = asyncio.StreamReaderProtocol(reader, loop=loop)
-        transport, _ = await loop.create_pipe_connection(lambda: protocol, endpoint(state_dir))
+        transport = await winpipe.connect(loop, protocol, endpoint(state_dir))
         writer = asyncio.StreamWriter(transport, protocol, reader, loop)
         return reader, writer
 
@@ -49,8 +54,7 @@ async def open_connection(state_dir: Path, timeout: float):
 
 async def close_server(server, state_dir: Path) -> None:
     if sys.platform == "win32":
-        for pipe_server in server:
-            pipe_server.close()
+        await server.close()
     else:
         server.close()
         await server.wait_closed()
