@@ -167,13 +167,11 @@ class Daemon:
                         room_id, limit=ROOM_SYNC_PAGE_SIZE, since_seq=since
                     )
                 except RelayError as exc:
-                    if exc.code != "BAD_MESSAGE" or target is not None or since == 0:
+                    if (exc.code != "BAD_MESSAGE" or exc.message != "invalid cursor or limit"
+                            or target is not None or since <= 0):
                         raise
-                    page = await self.client.room_list(
-                        room_id, limit=ROOM_SYNC_PAGE_SIZE, since_seq=0
-                    )
-                    if page["last_seq"] >= since:
-                        raise
+                    # A saved positive cursor and the fixed valid limit leave
+                    # only a lower Relay seq. Commit the reset before fetching.
                     print("[daemon] Relay room sequence moved backward; replaying retained history",
                           flush=True)
                     for seq, (attempt, _) in tuple(live.items()):
@@ -184,6 +182,7 @@ class Daemon:
                         self.state_dir,
                     )
                     cursors[room_id] = since = 0
+                    continue
                 if target is None:
                     target = page["last_seq"]
                 next_seq = page["next_seq"]

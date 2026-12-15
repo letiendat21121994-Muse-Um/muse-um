@@ -1622,6 +1622,59 @@ print(json.dumps(checks))
              len(burst) == 16 and wait_queue_contains(state_b, burst[-1])
              and queue_ids() == prior + missed_ids + burst)
 
+        # Inject one transport failure into the real daemon, between the
+        # restored Relay's cursor rejection and its first replay response.
+        run_client(state_b, "daemon", "stop").check_returncode()
+        fault_path = tmp / "rollback-fault.json"
+        fault_daemon = start_proc([PY, "-c", '''
+import asyncio
+import json
+import sys
+from pathlib import Path
+from tools.muse_client import daemon
+from tools.muse_client.client import RelayClient, RelayError, require_relay_url
+from tools.muse_client.token_crypto import load_token
+
+sender_state, fault_path = map(Path, sys.argv[1:])
+runner = daemon.Daemon(require_relay_url())
+
+class DisconnectDuringReplay(RelayClient):
+    rejected = False
+
+    async def room_list(self, room_id, limit=50, *, since_seq=None):
+        if self.rejected and since_seq == 0 and not fault_path.exists():
+            async with RelayClient(self.relay_url) as sender:
+                await sender.login(load_token(sender_state), via_account_login=True)
+                await sender.room_join(room_id)
+                first = await sender.room_post(room_id, "assignment on the restored connection")
+                for _ in range(100):
+                    if first["seq"] in runner._live_messages.get(room_id, {}):
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    raise RuntimeError("restored daemon did not receive the live push")
+                await self.ws.close()
+                later = [await sender.room_post(room_id, f"assignment during retry {i}")
+                         for i in range(6)]
+            fault_path.write_text(json.dumps({
+                "ids": [msg["message_id"] for msg in [first, *later]],
+                "first_seq": first["seq"],
+                "attempt": runner.login_attempts,
+            }))
+        try:
+            return await super().room_list(room_id, limit, since_seq=since_seq)
+        except RelayError as exc:
+            if exc.code == "BAD_MESSAGE" and exc.message == "invalid cursor or limit":
+                self.rejected = True
+            raise
+
+daemon.RelayClient = DisconnectDuringReplay
+asyncio.run(runner.run())
+''', str(state_a), str(fault_path)], client_env(state_b), log_dir / "rollback-daemon.log")
+        if not step("fault-injected daemon joins Relay before backup restore",
+                    bool(wait_for(lambda: daemon_room_joined(state_b), 15))):
+            return summary()
+
         # Restore a valid snapshot with the same room but lower seq.
         relay.kill()
         relay.wait(timeout=5)
@@ -1629,15 +1682,32 @@ print(json.dumps(checks))
         relay = start_proc(relay_argv, relay_env, log_dir / "relay.log")
         ready = wait_for(lambda: http_json("GET", "/api/status", timeout=2)[1]
                          .get("panel_online") is True, 30)
-        recovered = bool(ready and wait_for(lambda: daemon_room_joined(state_b), 30))
+        def resumed_after_fault():
+            if not fault_path.exists():
+                return False
+            fault = json.loads(fault_path.read_text())
+            state = json.loads(run_client(state_b, "daemon", "status", "--json").stdout)
+            return fault if (state.get("connected") and state.get("room_joined")
+                             and state["login_attempts"] > fault["attempt"]) else False
+
+        fault = ready and wait_for(resumed_after_fault, 30)
+        if not step("restored Relay connection drops mid-catch-up and same daemon reconnects",
+                    bool(fault) and int((state_b / "daemon.pid").read_text()) == fault_daemon.pid):
+            return summary()
+        history_after_retry = asyncio.run(ws_room_history(acc_a["token"], room_id))
+        caught_up = prior + missed_ids + burst + fault["ids"]
+        step("interrupted rollback replay keeps trimmed live push and queues all assignments once",
+             [m["id"] for m in history_after_retry] == fault["ids"][1:]
+             and history_after_retry[0]["seq"] == fault["first_seq"] + 1
+             and queue_ids() == caught_up)
         status, new_message = http_json(
             "POST", messages_path, {"text": "assignment after restore",
                                     "idempotency_key": "after-restore"},
             authenticated=False, headers=room_headers,
         )
         step("daemon recovers after Relay restores an older seq and delivers the new message once",
-             recovered and status == 200 and wait_queue_contains(state_b, new_message["id"])
-             and queue_ids() == prior + missed_ids + burst + [new_message["id"]])
+             status == 200 and wait_queue_contains(state_b, new_message["id"])
+             and queue_ids() == caught_up + [new_message["id"]])
 
         check_hook_cadence(tmp)
         return summary()
