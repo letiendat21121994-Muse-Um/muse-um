@@ -556,7 +556,7 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
     if actor is None:
         return _json_response(401, {"error": "login required"})
     role = state.accounts[actor]["role"]
-    room_action = re.fullmatch(r"/api/rooms/([^/]+)/(messages|ack|members)", path)
+    room_action = re.fullmatch(r"/api/rooms/([^/]+)/(messages|ack|members|search)", path)
     admin_path = (path in {"/api/accounts", "/api/pair", "/api/revoke", "/api/tokens"}
                   or (path == "/api/rooms" and (method == "POST" or param("scope") == "all"))
                   or (path.startswith("/api/rooms/") and path.endswith("/invite")))
@@ -601,8 +601,33 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
                 return _json_response(200, result)
             if (action, method) == ("ack", "POST"):
                 return _json_response(200, {"ack_seq": _ack(state, room_id, actor, body.get("seq"))})
+            if (action, method) == ("search", "POST"):
+                query = body.get("query")
+                before = body.get("before_seq", room["last_seq"] + 1)
+                if (not isinstance(query, str) or not 1 <= len(query.strip()) <= 200
+                        or type(before) is not int or not 1 <= before <= room["last_seq"] + 1):
+                    raise ValueError("invalid search query or cursor")
+                query = query.strip().casefold()
+                matches = []
+                for message in reversed(room["messages"]):
+                    if message["seq"] < before and query in message["text"].casefold():
+                        matches.append(message)
+                        if len(matches) == 51:
+                            break
+                return _json_response(200, {"messages": matches[:50],
+                                            "next_before_seq": matches[49]["seq"] if len(matches) > 50 else None})
             if (action, method) == ("members", "GET"):
-                return _json_response(200, _members_list(state, room))
+                online, daemons = set(), set()
+                for meta in state.conn_meta.values():
+                    if meta["account_id"] in room["members"] and _authenticated(state, meta):
+                        online.add(meta["account_id"])
+                        if meta.get("daemon"):
+                            daemons.add(meta["account_id"])
+                return _json_response(200, [
+                    {**member, "online": member["account_id"] in online,
+                     "daemon_online": member["account_id"] in daemons}
+                    for member in _members_list(state, room)
+                ])
         except ValueError as exc:
             return _json_response(400, {"error": str(exc)})
         return _json_response(405, {"error": "method not allowed"})
@@ -873,6 +898,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
         meta["session_id"] = session_id
         meta["account_id"] = account_id
         meta["token_id"] = _token_id(_token_hash(data["token"]))
+        meta["daemon"] = data.get("daemon") is True
         meta["joined"] = set()
         log.info("login %s", _short(account_id))
         await _send_result(ws, req_id, "login_result",
