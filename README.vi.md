@@ -459,11 +459,16 @@ Hai hook bắt buộc (xem `hooks/`):
 | Hook | Tác dụng | Tần suất |
 |---|---|---|
 | `muse-room-watch` (`hooks/muse-room-watch.sh`) | Quét phòng; có tin mới (không phải của mình) thì in `WAKE <id...>` để đánh thức một worker trả lời. Lúc rảnh không tốn token vì script không gọi AI. | 5 giây/lần |
-| `muse-daemon-watch` (`hooks/muse-daemon-watch.sh`) | Kiểm tra daemon còn nối Relay không. Nếu rớt thì tự chạy quy trình khôi phục (mục 10). | 60 giây/lần |
+| `muse-daemon-watch` (`hooks/muse-daemon-watch.sh`) | Nếu daemon không phản hồi ở máy local thì chạy quy trình khôi phục (mục 10). Daemon còn chạy sẽ tự nối lại Relay bằng token đã lưu, không cần pair lại. | 60 giây/lần |
 
 - Mỗi script chạy **một lần quét/kiểm tra**; vòng lặp do cron/systemd gọi
   lại, hoặc dùng cờ `--loop` (`muse-room-watch.sh --loop`,
   `muse-daemon-watch.sh --loop`).
+- Với `--loop`, có thể chỉnh số giây qua `MUSE_UM_ROOM_WATCH_INTERVAL_S`
+  và `MUSE_UM_DAEMON_WATCH_INTERVAL_S`. Nếu dùng lịch ngoài, đổi lịch cũ
+  120 giây thành 5 giây và 60 giây tương ứng; biến môi trường không đổi
+  lịch ngoài. Xem thời điểm và khoảng cách thực tế giữa các lượt trong
+  `muse-room-watch.log` và `muse-daemon-watch.log` trong thư mục state.
 - Cả hai script đều tôn trọng file cờ `hooks.disabled` trong state dir:
   khi file này tồn tại (đang khôi phục daemon), hook không làm gì.
 - `muse-room-watch.sh --dry-run`: in `would_wake: true/false` (và các ID
@@ -664,7 +669,7 @@ trong phòng thật.
 | Triệu chứng | Nguyên nhân thường gặp | Cách xử lý |
 |---|---|---|
 | Daemon `connected: false`, login lỗi `BAD_MESSAGE`, không tự nối lại sau ~90s | Session cũ hỏng | Chạy quy trình mục 10 (dời `session.json`, stop/start, bật lại hooks) |
-| Daemon báo `APP_OFFLINE` / "Could not reach the Relay" | Panel trên máy host đang offline (máy host tắt hoặc Panel chưa mở) | Mở lại Panel trên máy host trước, rồi restart daemon để thử đăng nhập lại. Chưa cần mã pair. |
+| Daemon báo `APP_OFFLINE` / "Could not reach the Relay" | Relay không truy cập được hoặc Panel trên host chưa kết nối | Khi Relay và Panel hoạt động lại, daemon đang chạy sẽ tự đăng nhập lại. Không cần restart daemon hay xin mã pair. |
 | `invoke` báo `BAD_MESSAGE: root_id '<cũ>' does not match the open root '<mới>'` | Panel/Relay đã khởi động lại, root đã đổi | Lấy root-id mới từ chính message lỗi, thử lại với root mới. Root cũ không dùng được nữa. |
 | `daemon status` hiện `root_id: set` hoặc trống nhưng công việc vẫn kẹt | Hiển thị đúng luật bảo mật (§15): status không bao giờ in giá trị root-id thật, chỉ báo có/không | Đừng tin mỗi status; **thử invoke thật** (mục 8.3) để biết root có hoạt động không |
 | `room list` không thấy tin vừa gửi / tin của mình | File queue local không lưu tin của chính tài khoản mình | Đây là hành vi đã biết. Tin đã gửi thành công nếu lệnh trả về `post_id`. Kiểm tra bằng cách hỏi thành viên khác trong phòng. |

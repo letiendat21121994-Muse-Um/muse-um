@@ -216,8 +216,11 @@ concatenate, verify SHA-256 client-side.
   Never print the token; never write it to a plain file.
 - `session.json` — `{session_id, account_id, room_id, relay_url}`.
 - `room-queue.jsonl` — one JSON message per line, appended by the daemon
-  for every incoming `room_message` NOT authored by self. `room list`
-  reads this file (works even when the session is dead).
+  in room sequence order for both live and missed messages NOT authored
+  by self. `room list` reads this file even while offline.
+- `room-cursors.json` — the last locally delivered sequence per account
+  and room. The daemon advances it only after writing the queue page.
+  Browser acknowledgments do not advance this local cursor.
 - `daemon.sock` — Unix socket for CLI ↔ daemon JSON requests
   `{command, ...}` → `{ok, ...}` / `{ok:false, error}`.
 - `daemon.pid`, `daemon.log`, `daemon-status.json`.
@@ -269,9 +272,16 @@ concatenate, verify SHA-256 client-side.
   causing repeat wake-ups — guide §9.2). If new foreign messages exist,
   print `WAKE <message-id...>` (and exit 0); else stay silent.
   State file: `~/.cache/muse-um/room-watch-state.json`.
-- `hooks/muse-daemon-watch.sh` — every 60s: run `daemon status`; if not
-  `connected: true`, run the recovery (§13).
+- `hooks/muse-daemon-watch.sh` — every 60s: run `daemon status`; run
+  recovery (§13) only if the daemon is not responding. A responsive
+  daemon retries the Relay itself.
 - `hooks/recover-daemon.sh` — the recovery procedure (§13).
+- Use `--loop` to apply the built-in cadence, with optional overrides
+  `MUSE_UM_ROOM_WATCH_INTERVAL_S` and `MUSE_UM_DAEMON_WATCH_INTERVAL_S`.
+  With an external scheduler, configure its one-shot cadence separately.
+  Both modes log UTC cycle start, configured interval and measured
+  start-to-start interval to `muse-room-watch.log` or
+  `muse-daemon-watch.log` under the client state directory.
 
 ## 13. Recovery procedure (guide §10 — implement exactly)
 
@@ -286,10 +296,12 @@ concatenate, verify SHA-256 client-side.
 
 Why step 4 can still show `room_joined: true` after the session file
 was moved away: the daemon remembers its last room in
-`daemon-status.json` (rewritten on every join and every incoming room
-message) and re-joins that room on startup when `session.json` has no
+`daemon-status.json` and re-joins that room on startup when `session.json` has no
 room. After a Relay restart, the daemon automatically logs in with its
-saved account token when the Panel is back online and rejoins the same room.
+saved account token once the Panel has reconnected, rejoins the same
+room, and replays retained pages with `room_list` + `since_seq`. If the
+Relay has already trimmed missed sequences, the daemon logs the gap and
+continues with retained history.
 If the saved room is missing (for example, a different state file was used),
 the daemon stays logged in without a room.
 

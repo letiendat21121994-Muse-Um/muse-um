@@ -42,6 +42,8 @@ What it does (see PROTOCOL.md for the contract each step checks):
      Windows service module import without pywin32 on Linux.
   14. GET /health -> 200 (re-checked at the end).
   15. Restart Relay with both daemons alive and verify durable room state.
+  16. Replay offline messages once and check both hook cadences.
+  16. Replay offline messages once and check both hook cadences.
 
 Every step prints [PASS]/[FAIL]; the exit code is non-zero if any step
 fails. All child processes are terminated and temp dirs removed on exit.
@@ -294,6 +296,68 @@ def wait_queue_contains(state_dir: Path, msg_id: str, timeout: float = 20.0) -> 
         except Exception:
             return False
     return bool(wait_for(_check, timeout, interval=0.5))
+
+
+def check_hook_cadence(tmp: Path) -> None:
+    state = tmp / "watch-cadence"
+    state.mkdir()
+    (state / "hooks.disabled").touch()
+    watchers = (("muse-room-watch", "MUSE_UM_ROOM_WATCH_INTERVAL_S", 5, 0.3),
+                ("muse-daemon-watch", "MUSE_UM_DAEMON_WATCH_INTERVAL_S", 60, 0.5))
+
+    def cycles(name):
+        path = state / (name + ".log")
+        try:
+            return [json.loads(line) for line in path.read_text().splitlines()]
+        except (FileNotFoundError, ValueError):
+            return []
+
+    running = []
+    try:
+        for name, key, default, interval in watchers:
+            argv = ["bash", str(REPO_ROOT / "hooks" / (name + ".sh"))]
+            env = client_env(state)
+            env.pop(key, None)
+            once = subprocess.run(argv, env=env, timeout=5, capture_output=True)
+            entries = cycles(name)
+            step(f"{name}: defaults to {default}s in one-shot mode",
+                 once.returncode == 0 and len(entries) == 1
+                 and entries[0]["mode"] == "once"
+                 and entries[0]["configured_interval_s"] == default)
+            p = subprocess.Popen([*argv, "--loop"], env={**env, key: str(interval)},
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+            running.append((p, name, interval))
+
+        def loop_cycles(name):
+            entries = [entry for entry in cycles(name) if entry["mode"] == "loop"]
+            return entries[1:3] if len(entries) >= 3 else None
+
+        for _, name, interval in running:
+            entries = wait_for(lambda: loop_cycles(name), 5, interval=0.05)
+            step(f"{name}: logs measured start-to-start loop cadence with override",
+                 bool(entries) and all(entry["timestamp"]
+                     and entry["configured_interval_s"] == interval
+                     and interval - 0.03 <= entry["actual_interval_s"] <= interval + 0.25
+                     for entry in entries))
+    finally:
+        for p, _, _ in running:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGTERM)
+            p.wait(timeout=5)
+
+    (state / "hooks.disabled").unlink()
+    ids = [f"test-message-{i}" for i in range(201)]
+    (state / "room-queue.jsonl").write_text("".join(
+        json.dumps({"id": msg_id, "author_account_id": "test-author"}) + "\n"
+        for msg_id in ids
+    ))
+    argv = ["bash", str(REPO_ROOT / "hooks" / "muse-room-watch.sh")]
+    first = subprocess.run(argv, env=client_env(state), timeout=5, capture_output=True, text=True)
+    second = subprocess.run(argv, env=client_env(state), timeout=5, capture_output=True, text=True)
+    step("room watcher does not wake again for delivered messages outside its 200-ID window",
+         first.returncode == second.returncode == 0
+         and first.stdout.split() == ["WAKE", *ids] and not second.stdout)
 
 
 # ------------------------------------------------------------- raw WS -----
@@ -1261,6 +1325,16 @@ print(json.dumps(checks))
 
         relay.kill()
         relay.wait(timeout=5)
+        def daemon_retrying() -> bool:
+            status = json.loads(run_client(state_b, "daemon", "status", "--json").stdout)
+            return status.get("ok") and not status.get("connected") and bool(status.get("last_error"))
+
+        step("same daemon enters retry while Relay is down", bool(wait_for(daemon_retrying, 15)))
+        watch = subprocess.run(["bash", str(REPO_ROOT / "hooks" / "muse-daemon-watch.sh")],
+                               env=client_env(state_b), capture_output=True, text=True, timeout=10)
+        step("watchdog does not restart a responsive daemon during Relay outage",
+             watch.returncode == 0 and "leaving reconnect to daemon" in watch.stdout
+             and (state_b / "daemon.pid").read_text() == pid_before)
         relay = start_proc(relay_argv, relay_env, log_dir / "relay.log")
         ok = wait_for(lambda: http_json("GET", "/api/status", timeout=2)[1]
                       .get("panel_online") is True, 30)
@@ -1466,6 +1540,35 @@ print(json.dumps(checks))
              http_json("POST", "/api/logout", {}, authenticated=False, headers=browser)[0] == 200
              and http_json("GET", "/api/session", authenticated=False, headers=browser)[0] == 401)
 
+        # --- 16. Catch up while starting a daemon that missed several posts ---
+        queue_path = state_b / "room-queue.jsonl"
+        def queue_ids():
+            return [json.loads(line)["id"] for line in queue_path.read_text().splitlines()]
+
+        wait_queue_contains(state_b, created[1]["id"])
+        stopped = run_client(state_b, "daemon", "stop")
+        prior = queue_ids()
+        missed = [http_json("POST", messages_path,
+                            {"text": f"offline assignment {i}", "idempotency_key": f"offline-{i}"},
+                            authenticated=False, headers=room_headers) for i in range(2)]
+        missed_ids = [reply.get("id") for _, reply in missed]
+        step("two assignments reach the Relay while absent from the stopped daemon's queue",
+             stopped.returncode == 0 and all(status == 200 for status, _ in missed)
+             and queue_ids() == prior and not any(msg_id in prior for msg_id in missed_ids))
+
+        daemon_headers = {"Authorization": "Bearer " + acc_b["token"]}
+        step("browser-side acknowledgment does not stand in for local delivery",
+             http_json("POST", f"/api/rooms/{room_id}/ack", {"seq": missed[-1][1]["seq"]},
+                       authenticated=False, headers=daemon_headers)[0] == 200)
+        started = run_client(state_b, "daemon", "start")
+        step("rejoined daemon delivers both offline assignments exactly once in seq order",
+             started.returncode == 0 and bool(wait_for(lambda: daemon_room_joined(state_b), 20))
+             and queue_ids() == prior + missed_ids)
+        restarted = run_client(state_b, "daemon", "restart", "--timeout", "20")
+        step("daemon restart does not enqueue previously delivered assignments again",
+             restarted.returncode == 0 and queue_ids() == prior + missed_ids)
+
+        check_hook_cadence(tmp)
         return summary()
     finally:
         # Daemons first (clean shutdown via the CLI), then Relay/Panel.

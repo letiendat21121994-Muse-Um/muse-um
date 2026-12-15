@@ -3,8 +3,7 @@
 - Holds one WebSocket connection to the Relay.
 - On start, auto-logs in with the saved encrypted token
   (``via_account_login: true``) and re-joins the saved room.
-- Appends every incoming ``room_message`` NOT authored by self to
-  ``room-queue.jsonl``.
+- Syncs missed and live messages NOT authored by self to ``room-queue.jsonl``.
 - Serves the CLI over a local Unix socket or Windows named pipe:
   JSON ``{command, ...}`` -> ``{ok, ...}`` / ``{ok:false, error}``.
 - Writes ``daemon.pid``, ``daemon.log`` (via the spawn parent) and
@@ -32,18 +31,20 @@ from .state import (
     DAEMON_LOG_FILE,
     DAEMON_PID_FILE,
     DAEMON_STATUS_FILE,
-    ROOM_QUEUE_FILE,
+    ROOM_CURSOR_FILE,
     append_queue,
     get_state_dir,
     load_root_id,
     load_session,
     read_queue,
+    save_room_cursors,
     save_session,
     state_path,
 )
 from .token_crypto import load_token
 
 STATUS_WRITE_INTERVAL_S = 10.0
+ROOM_SYNC_PAGE_SIZE = 10
 
 
 def _read_dict(path: Path) -> dict:
@@ -103,6 +104,11 @@ class Daemon:
         self.last_error: str | None = None
         self.login_attempts = 0
         self._saved_room = _last_room(self.state_dir, _read_dict(self.state_dir / "session.json"))
+        self._room_cursors = _read_dict(self.state_dir / ROOM_CURSOR_FILE)
+        self._queued_ids = {msg.get("id") for msg in read_queue(self.state_dir)
+                            if isinstance(msg, dict)}
+        self._dirty_rooms: set[str] = set()
+        self._sync_lock = asyncio.Lock()
         self._stop = asyncio.Event()
         self._sock_server = None
         self._status_task: asyncio.Task | None = None
@@ -126,23 +132,60 @@ class Daemon:
     def write_status(self) -> None:
         path = state_path(DAEMON_STATUS_FILE, self.state_dir)
         tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps({**self.status_dict(), "updated_at": time.time()}, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(tmp, path)
+        try:
+            tmp.write_text(
+                json.dumps({**self.status_dict(), "updated_at": time.time()}, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
+        except OSError:
+            print("[daemon] could not write daemon status", flush=True)
 
     # -- room messages ---------------------------------------------------
     def _on_room_message(self, push: dict) -> None:
-        message = push.get("message") or {}
-        if not isinstance(message, dict):
-            return
-        if self.account_id is not None and message.get(
-            "author_account_id"
-        ) == self.account_id:
-            return  # never store our own messages (§10)
-        append_queue(message, self.state_dir)
-        self.write_status()
+        room_id = push.get("room_id")
+        if isinstance(room_id, str):
+            self._dirty_rooms.add(room_id)
+
+    async def _sync_room(self, room_id: str) -> None:
+        async with self._sync_lock:
+            self._dirty_rooms.discard(room_id)
+            assert self.client is not None and self.account_id is not None
+            cursors = self._room_cursors.setdefault(self.account_id, {})
+            since = cursors.get(room_id, 0)
+            target = None
+            while target is None or since < target:
+                page = await self.client.room_list(
+                    room_id, limit=ROOM_SYNC_PAGE_SIZE, since_seq=since
+                )
+                if target is None:
+                    target = page["last_seq"]
+                if page["first_seq"] > since + 1:
+                    print(f"[daemon] room history no longer retains seq "
+                          f"{since + 1}–{page['first_seq'] - 1}", flush=True)
+                for message in page["messages"]:
+                    message_id = message["id"]
+                    if (message["author_account_id"] != self.account_id
+                            and message_id not in self._queued_ids):
+                        append_queue(message, self.state_dir)
+                        self._queued_ids.add(message_id)
+                next_seq = page["next_seq"]
+                if next_seq == since:
+                    break
+                save_room_cursors(
+                    {**self._room_cursors, self.account_id: {**cursors, room_id: next_seq}},
+                    self.state_dir,
+                )
+                cursors[room_id] = since = next_seq
+
+    async def _join_room(self, room_id: str) -> dict:
+        assert self.client is not None
+        joined = await self.client.room_join(room_id)
+        await self._sync_room(room_id)
+        self.room_id = room_id
+        self.room_joined = True
+        self.members = joined.get("members", []) or []
+        return joined
 
     # -- connection lifecycle --------------------------------------------
     async def _login_and_join(self) -> None:
@@ -162,9 +205,7 @@ class Daemon:
         self.room_id = saved.get("room_id") or saved.get("last_room_id") or self._saved_room
         if self.room_id:
             try:
-                joined = await self.client.room_join(self.room_id)
-                self.room_joined = True
-                self.members = joined.get("members", []) or []
+                await self._join_room(self.room_id)
             except RelayError as exc:
                 if exc.code not in {"NOT_FOUND", "FORBIDDEN"}:
                     raise
@@ -205,8 +246,14 @@ class Daemon:
                 next_ping = asyncio.get_running_loop().time() + 30
                 while not self._stop.is_set():
                     await asyncio.sleep(1)
-                    if self.client.ws is None or self.client.ws.close_code is not None:
+                    if self.client.disconnected:
                         break
+                    for room_id in tuple(self._dirty_rooms):
+                        try:
+                            await self._sync_room(room_id)
+                        except RelayError as exc:
+                            if exc.code != "NOT_FOUND" or room_id == self.room_id:
+                                raise
                     if asyncio.get_running_loop().time() >= next_ping:
                         await self.client.ping()
                         next_ping = asyncio.get_running_loop().time() + 30
@@ -227,11 +274,12 @@ class Daemon:
                       f"{self.last_error}; retrying in {delay:g}s", flush=True)
                 delay = min(delay * 2, 60.0)
             finally:
+                self.connected = False
+                self.room_joined = False
                 if self.client is not None:
                     await self.client.close()
                     self.client = None
-                self.connected = False
-                self.room_joined = False
+                self._dirty_rooms.clear()
                 self.write_status()
             if self._stop.is_set():
                 break
@@ -298,10 +346,7 @@ class Daemon:
                     # join locally too so room post works right after
                     # create without an extra explicit join.
                     try:
-                        joined = await self.client.room_join(room_id)
-                        self.room_id = joined.get("room_id", room_id)
-                        self.room_joined = True
-                        self.members = joined.get("members", []) or []
+                        await self._join_room(room_id)
                         saved = load_session(self.state_dir) or {}
                         saved.update(
                             {
@@ -318,10 +363,7 @@ class Daemon:
                         pass
                 return {"ok": True, "room_id": room_id}
             if command == "join":
-                res = await self.client.room_join(req["room_id"])
-                self.room_id = res.get("room_id", req["room_id"])
-                self.room_joined = True
-                self.members = res.get("members", []) or []
+                await self._join_room(req["room_id"])
                 saved = load_session(self.state_dir) or {}
                 saved.update(
                     {
@@ -383,10 +425,7 @@ class Daemon:
     async def _status_writer(self) -> None:
         while not self._stop.is_set():
             await asyncio.sleep(STATUS_WRITE_INTERVAL_S)
-            try:
-                self.write_status()
-            except OSError:
-                pass
+            self.write_status()
 
 
 def run_daemon(relay_url: str, state_dir: Path | None = None) -> None:
