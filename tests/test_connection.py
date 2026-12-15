@@ -17,7 +17,7 @@ import websockets
 from tools.muse_client.client import RelayClient, RelayError, require_relay_url
 from tools.muse_client.connection import Route, RouteError
 from tools.muse_client.connection_setup import UNIT, install_service, probe, select_route, verify_service
-from tools.muse_client.forwarder import _copy
+from tools.muse_client.forwarder import Forwarder, _copy
 
 
 class ConnectionTests(unittest.IsolatedAsyncioTestCase):
@@ -111,6 +111,33 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RouteError) as error:
             Route(self.relay_url, "forwarder", "http://127.0.0.1:1")
         self.assertEqual(error.exception.code, "FORWARDER_TLS_REQUIRED")
+
+    async def test_forwarder_releases_silent_and_idle_tunnels(self):
+        for initial in (b"", b"upstream data"):
+            async def stall(reader, writer):
+                try:
+                    await reader.readuntil(b"\r\n\r\n")
+                    writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n" + initial)
+                    await writer.drain()
+                    await reader.read()
+                finally:
+                    writer.close()
+
+            upstream = await asyncio.start_server(stall, "127.0.0.1", 0)
+            async with upstream:
+                proxy = f"http://127.0.0.1:{upstream.sockets[0].getsockname()[1]}"
+                forwarder = Forwarder(Route("https://relay.invalid", "forwarder", proxy))
+                with patch("tools.muse_client.forwarder.TIMEOUT", 0.1), patch(
+                        "tools.muse_client.forwarder.IDLE_TIMEOUT", 0.1):
+                    server = await forwarder.start(0)
+                    async with server:
+                        reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+                        try:
+                            self.assertEqual(await asyncio.wait_for(reader.read(), 2), initial)
+                            self.assertEqual(forwarder.active, 0)
+                        finally:
+                            writer.close()
+                            await writer.wait_closed()
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("openssl"), "needs systemd-style paths and OpenSSL")
     async def test_forwarder_relaunch_uses_same_saved_route(self):

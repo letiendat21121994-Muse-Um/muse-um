@@ -7,6 +7,7 @@ import logging
 from .connection import LOOPBACK, TIMEOUT, Route, RouteError, proxy_endpoint, relay_endpoint
 
 log = logging.getLogger(__name__)
+IDLE_TIMEOUT = 90
 
 
 async def open_tunnel(route: Route):
@@ -47,7 +48,6 @@ async def _copy(reader, writer, on_data=None):
     while data := await reader.read(65536):
         if on_data is not None:
             on_data()
-            on_data = None
         writer.write(data)
         await writer.drain()
     if writer.can_write_eof():
@@ -80,15 +80,27 @@ class Forwarder:
         remote_writer = None
         tasks = []
         remote_data = False
+        loop = asyncio.get_running_loop()
+        deadline = 0.0
+
+        def sent():
+            nonlocal deadline
+            if remote_data:
+                deadline = loop.time() + IDLE_TIMEOUT
 
         def received():
             nonlocal remote_data
-            remote_data = True
-            self.delay = self.retry_at = 0
+            if not remote_data:
+                self.delay = self.retry_at = 0
+                remote_data = True
+            sent()
+
+        async def expire():
+            while (remaining := deadline - loop.time()) > 0:
+                await asyncio.sleep(remaining)
 
         try:
             async with self.lock:
-                loop = asyncio.get_running_loop()
                 remaining = self.retry_at - loop.time()
                 if remaining > 0:
                     await asyncio.sleep(remaining)
@@ -97,13 +109,15 @@ class Forwarder:
                 except RouteError as exc:
                     self.backoff(exc)
                     return
-            sending = asyncio.create_task(_copy(local_reader, remote_writer))
+            deadline = loop.time() + TIMEOUT
+            sending = asyncio.create_task(_copy(local_reader, remote_writer, sent))
             receiving = asyncio.create_task(_copy(remote_reader, local_writer, received))
-            tasks = [sending, receiving]
+            watchdog = asyncio.create_task(expire())
+            tasks = [sending, receiving, watchdog]
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            if receiving not in done and sending.exception() is None:
-                await asyncio.wait([receiving])
-            if receiving.done() and not remote_data:
+            if done == {sending} and sending.exception() is None:
+                done, _ = await asyncio.wait([receiving, watchdog], return_when=asyncio.FIRST_COMPLETED)
+            if not remote_data and (receiving in done or watchdog in done):
                 self.backoff(RouteError("TUNNEL_NO_RELAY_RESPONSE",
                                         "CONNECT returned 200 but upstream sent no data"))
         finally:
