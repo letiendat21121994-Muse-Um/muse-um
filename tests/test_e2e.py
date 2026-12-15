@@ -1181,6 +1181,7 @@ asyncio.run(check())
         check = subprocess.run(
             [PY, "-c", '''
 import asyncio
+from contextlib import redirect_stdout
 import json
 import os
 import sys
@@ -1292,7 +1293,8 @@ async def rollback_buffer():
     await daemon._sync_room("room")
     return [m["id"] for m in read_queue(rollback_state)] == ["new-live", "9", "10", "11", "12"]
 
-checks["rollback_buffer"] = asyncio.run(rollback_buffer())
+with redirect_stdout(sys.stderr):
+    checks["rollback_buffer"] = asyncio.run(rollback_buffer())
 print(json.dumps(checks))
 ''', str(ipc_state)],
             cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15)
