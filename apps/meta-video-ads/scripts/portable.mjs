@@ -14,8 +14,9 @@ while (!(await free(port))) port++;
 const url = `http://127.0.0.1:${port}`;
 const dataDir = process.env.DATA_DIR || resolve(root, "data");
 const idFile = resolve(dataDir, "instance-id");
-let instance;
-try { instance = readFileSync(idFile, "utf8").trim(); } catch {
+let instance = "";
+try { instance = readFileSync(idFile, "utf8").trim(); } catch {}
+if (!/^[0-9a-f]{12}$/.test(instance)) {
   instance = randomBytes(6).toString("hex");
   mkdirSync(dataDir, { recursive: true });
   writeFileSync(idFile, instance);
@@ -33,9 +34,18 @@ const app = spawn(process.execPath, ["scripts/run.mjs", "start"], { env, stdio: 
 app.on("exit", (code) => process.exit(code ?? 1));
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => app.kill("SIGTERM"));
 
+let ready = false;
 for (let i = 0; i < 120; i++) {
-  if (await fetch(url).then((r) => r.ok, () => false)) break;
+  if (await fetch(url).then((r) => r.ok, () => false)) {
+    ready = true;
+    break;
+  }
   await setTimeout(500);
+}
+if (!ready) {
+  console.error(`\nMeta Video Ads (demo) không khởi động được tại ${url} sau 60 giây.\n`);
+  app.kill("SIGTERM");
+  process.exit(1);
 }
 console.log(`\nMeta Video Ads (demo) đang chạy tại ${url}\nĐóng cửa sổ này để tắt ứng dụng.\n`);
 if (process.platform === "win32" && !process.env.NO_BROWSER)

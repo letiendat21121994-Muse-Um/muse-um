@@ -20,10 +20,10 @@ if ! (cd "$CACHE" && grep " $FFMPEG_ZIP.zip\$" ffmpeg.sha256 | sha256sum -c - >/
   (cd "$CACHE" && grep " $FFMPEG_ZIP.zip\$" ffmpeg.sha256 | sha256sum -c -)
 fi
 
-tar --exclude=./node_modules --exclude=./.next --exclude=./data --exclude=./dist --exclude=./.portable-cache --exclude='./.env*' -cf - . | tar -xf - -C "$OUT/app"
+tar --exclude=./node_modules --exclude=./.next --exclude=./data --exclude=./dist --exclude=./.portable-cache --exclude='./.env*' --exclude='./*.tsbuildinfo' -cf - . | tar -xf - -C "$OUT/app"
 cd "$OUT/app"
 npm ci --no-audit --no-fund && npm run build
-rm -rf .next/cache node_modules app tests postcss.config.mjs tsconfig.json next-env.d.ts portable README.md .gitignore .env.example scripts/package-windows.sh scripts/smoke.ts
+rm -rf .next/cache node_modules app tests postcss.config.mjs tsconfig.json tsconfig.tsbuildinfo next-env.d.ts portable README.md .gitignore .gitattributes .env.example scripts/package-windows.sh scripts/smoke.ts scripts/meta-readonly.ts
 npm ci --omit=dev --os=win32 --cpu=x64 --ignore-scripts --no-audit --no-fund
 rm -rf node_modules/@next/swc-*
 cd - >/dev/null
