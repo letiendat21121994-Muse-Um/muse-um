@@ -9,8 +9,8 @@ shared repo on the host.
 The wire protocol is the single source of truth: [`PROTOCOL.md`](PROTOCOL.md).
 Vietnamese guide: [`README.vi.md`](README.vi.md).
 
-> **Status:** working prototype. End-to-end test suite passes **60/60 steps**
-> (`tests/test_e2e.py`). The Windows host setup (Tailscale, Python 3.12,
+> **Status:** working prototype with an [automated end-to-end suite](#testing).
+> The Windows host setup (Tailscale, Python 3.12,
 > running Relay + Panel) is done on the host's own Windows machine.
 
 ## Architecture
@@ -162,21 +162,31 @@ operation still needs a Windows run to verify.
 
 ## Testing
 
-Real end-to-end test (`tests/test_e2e.py`): starts a real Relay + Panel on
-`127.0.0.1:8000`, creates 2 accounts, pairs/logs in 2 demo clients,
-creates a room, invites, joins, posts/replies, checks `room list` ordering,
-asserts the exact `result` shape of every invoke tool, verifies `daemon
-status` never leaks root/session ids, verifies CLI `invoke` and `room list`
-still work with the daemon stopped, checks `BAD_MESSAGE` on a wrong root id,
-`FORBIDDEN` on sandbox escape, chunked upload of a ~600 KB file with SHA-256
-check, and `/health` returning 200.
+The end-to-end suite (`tests/test_e2e.py`) starts a real Relay, Panel, and
+two client daemons on loopback, using temporary state and generated test
+credentials. It checks pairing, room invites and joins, posting and receiving
+messages, missed-message replay in sequence without duplicates after a daemon
+comes back online, and automatic daemon reconnect with history preserved across
+a Relay restart. It also exercises room history, the tool protocol and hooks.
+
+One-time setup on Linux (Python 3.12 and Bash):
 
 ```bash
-.venv/bin/python tests/test_e2e.py
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r tests/requirements-e2e.txt
 ```
 
-Each step prints `[PASS]`/`[FAIL]`; non-zero exit if any step fails.
-The persistence and token recovery suite has 94 checks.
+Run the suite with coverage locally or in CI:
+
+```bash
+bash tests/run_e2e.sh
+```
+
+The command exits nonzero on a failed check, prints the coverage table, and
+writes `coverage-e2e.json` with Python line and branch data for the Relay,
+Panel, and clients (including subprocesses). GitHub Actions uploads this file
+as the `core-e2e-coverage` artifact. The report does not cover browser
+JavaScript or native Windows execution.
 
 ## Roadmap — v1 for Windows (30 days)
 
@@ -205,7 +215,7 @@ muse-um/
 │   ├── muse-daemon-watch.sh  # Daemon check every 60s
 │   └── recover-daemon.sh     # Recovery procedure
 └── tests/
-    └── test_e2e.py        # End-to-end test (60/60 passing)
+    └── test_e2e.py        # End-to-end test
 ```
 
 ## License
