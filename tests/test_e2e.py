@@ -4,7 +4,7 @@
     .venv/bin/python tests/test_e2e.py [--keep-logs]
 
 What it does (see PROTOCOL.md for the contract each step checks):
-  1. Starts the Relay on 127.0.0.1:8000, waits for GET /health -> 200.
+  1. Starts the Relay on a free loopback port, waits for GET /health -> 200.
   2. Starts the Panel (root_dir = a temp sandbox), waits for
      GET /api/status -> panel_online true.
   3. Creates 2 accounts via the Panel HTTP API, creates a pair code for each.
@@ -42,7 +42,6 @@ What it does (see PROTOCOL.md for the contract each step checks):
      Windows service module import without pywin32 on Linux.
   14. GET /health -> 200 (re-checked at the end).
   15. Restart Relay with both daemons alive and verify durable room state.
-  16. Replay offline messages once and check both hook cadences.
   16. Replay offline messages once and check both hook cadences.
 
 Every step prints [PASS]/[FAIL]; the exit code is non-zero if any step
@@ -89,20 +88,21 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-VENV_PY = REPO_ROOT / ".venv" / "bin" / "python"
-PY = str(VENV_PY) if VENV_PY.exists() else sys.executable
+PY = sys.executable
 
-RELAY_URL = os.environ.get("MUSE_UM_TEST_RELAY_URL", "http://127.0.0.1:8000")
-WS_URL = RELAY_URL.replace("http://", "ws://").replace("https://", "wss://")
+RELAY_URL: str
+WS_URL: str
 MSG_RE = re.compile(r"msg_[0-9a-f]{16}")
 ROOM_RE = re.compile(r"room_conn_[0-9a-f]{16}")
 ROOT_RE = re.compile(r"root_[0-9a-f]{8}")
@@ -135,11 +135,6 @@ def summary() -> int:
         if not ok:
             print(f"  FAILED: {name} — {detail}", flush=True)
     return 1 if failed else 0
-
-
-def last_line(text: str) -> str:
-    lines = text.strip().splitlines()
-    return lines[-1] if lines else ""
 
 
 def tail(text: str, n: int = 300) -> str:
@@ -451,8 +446,24 @@ async def ws_close_account(token, state_path):
 
 
 # ---------------------------------------------------------------- main ----
+def select_relay_port() -> int:
+    override = os.environ.get("MUSE_UM_TEST_RELAY_URL")
+    if override:
+        url = urllib.parse.urlsplit(override)
+        if not url.port or override != f"http://127.0.0.1:{url.port}":
+            raise ValueError("MUSE_UM_TEST_RELAY_URL must be http://127.0.0.1:<port>")
+        return url.port
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 def main() -> int:
-    global admin_token
+    global admin_token, RELAY_URL, WS_URL
+    port = select_relay_port()
+    RELAY_URL = f"http://127.0.0.1:{port}"
+    WS_URL = f"ws://127.0.0.1:{port}"
+    os.environ["no_proxy"] = "127.0.0.1"
     tmp = Path(tempfile.mkdtemp(prefix="muse-um-e2e-"))
     root_dir = tmp / "demo-root"
     root_dir.mkdir()
@@ -483,7 +494,8 @@ def main() -> int:
                  "relay/main.py not found — Relay not built yet")
             return summary()
         relay_state_path = tmp / "relay-state.json"
-        relay_env = dict(os.environ, RELAY_HOST="127.0.0.1", PYTHONPATH=str(REPO_ROOT),
+        relay_env = dict(os.environ, RELAY_HOST="127.0.0.1", RELAY_PORT=str(port),
+                         RELAY_TLS_CERT="", RELAY_TLS_KEY="", PYTHONPATH=str(REPO_ROOT),
                          RELAY_STATE_FILE=str(relay_state_path), RELAY_HISTORY_LIMIT="6",
                          RELAY_MAX_TOKENS_PER_ACCOUNT="2", RELAY_AUDIT_LIMIT="3",
                          RELAY_PANEL_KEY=PANEL_KEY, RELAY_INVOKE_KEY=INVOKE_KEY,
@@ -493,7 +505,8 @@ def main() -> int:
         admin_token = bootstrap.stdout.split("Token (shown once): ", 1)[1].strip()
         relay = start_proc(relay_argv, relay_env, log_dir / "relay.log")
         ok = bool(wait_for(
-            lambda: http_json("GET", "/health")[0] == 200, 30, 0.5))
+            lambda: relay.poll() is None and http_json("GET", "/health", authenticated=False)[0] == 200,
+            30, 0.5))
         if not step("relay start + GET /health -> 200", ok,
                     "relay did not answer /health within 30s; see logs/relay.log"
                     if not ok else ""):
@@ -555,16 +568,21 @@ def main() -> int:
                                                       pair.get("code", "")) \
                 and pair.get("expires_in") == 300
             step(f"pair code for account {name}", good,
-                 f"HTTP {code_http}: {pair}" if not good else "code issued (8 chars, 300s)")
+                 f"HTTP {code_http}, missing or invalid pair response" if not good
+                 else "code issued (8 chars, 300s)")
             if not good:
                 return summary()
             codes[name] = pair["code"]
 
         # --- 4. pair + daemon start for both clients -----------------------
         for name, state in (("A", state_a), ("B", state_b)):
-            r = run_client(state, "pair", "--code", codes[name])
+            try:
+                r = run_client(state, "pair", "--code", codes[name])
+            except subprocess.TimeoutExpired:
+                step(f"client {name}: pair --code", False, "pair command timed out")
+                return summary()
             if not step(f"client {name}: pair --code", r.returncode == 0,
-                        last_line(r.stdout + r.stderr) if r.returncode != 0 else ""):
+                        f"pair command exited {r.returncode}" if r.returncode != 0 else ""):
                 return summary()
             r = run_client(state, "daemon", "start")
             if not step(f"client {name}: daemon start", r.returncode == 0,
@@ -664,13 +682,20 @@ def main() -> int:
         step("post 3 more messages (A)", ok, "" if ok else "posts failed")
         if not ok:
             return summary()
-        # B's queue (foreign messages only) is, in time order:
-        #   post_a, reply_a2, extra[0], extra[1], extra[2]
+        # Live room history (including B's own reply_b) is, in time order:
+        #   post_a, reply_b, reply_a2, extra[0], extra[1], extra[2]
         r = run_client(state_b, "room", "list", "--limit", "2")
         found = MSG_RE.findall(r.stdout + r.stderr)
-        step("room list --limit 2 returns OLDEST 2",
-             found[:2] == [post_a, reply_a2],
-             f"got {found[:2]}, expected [{post_a}, {reply_a2}]")
+        step("room list --limit 2 returns OLDEST 2 (live, includes own messages)",
+             found[:2] == [post_a, reply_b],
+             f"got {found[:2]}, expected [{post_a}, {reply_b}]")
+        # B's local queue (foreign messages only) is, in time order:
+        #   post_a, reply_a2, extra[0], extra[1], extra[2]
+        r_local = run_client(state_b, "room", "list", "--local", "--limit", "2")
+        found_local = MSG_RE.findall(r_local.stdout + r_local.stderr)
+        step("room list --local --limit 2 returns OLDEST 2 from local queue",
+             found_local[:2] == [post_a, reply_a2],
+             f"got {found_local[:2]}, expected [{post_a}, {reply_a2}]")
 
         # --- 8. invoke: exact result shapes (app/panel.py) ---------------
         # BOOTSTRAP: no root-id has ever been stored in this fresh state
@@ -1363,7 +1388,7 @@ print(json.dumps(checks))
         session_before = json.loads(session_path.read_text())["session_id"]
         token_before = (state_b / "account.token").read_bytes()
 
-        relay.kill()
+        relay.terminate()
         relay.wait(timeout=5)
         def daemon_retrying() -> bool:
             status = json.loads(run_client(state_b, "daemon", "status", "--json").stdout)
@@ -1648,7 +1673,9 @@ print(json.dumps(checks))
         def queue_ids():
             return [json.loads(line)["id"] for line in queue_path.read_text().splitlines()]
 
-        wait_queue_contains(state_b, created[1]["id"])
+        if not step("daemon has received the last live post before going offline",
+                    wait_queue_contains(state_b, created[1]["id"])):
+            return summary()
         stopped = run_client(state_b, "daemon", "stop")
         prior = queue_ids()
         missed = [http_json("POST", messages_path,
@@ -1746,7 +1773,7 @@ asyncio.run(runner.run())
             return summary()
 
         # Restore a valid snapshot with the same room but lower seq.
-        relay.kill()
+        relay.terminate()
         relay.wait(timeout=5)
         relay_state_path.write_bytes(pre_burst_state)
         relay = start_proc(relay_argv, relay_env, log_dir / "relay.log")
@@ -1778,6 +1805,135 @@ asyncio.run(runner.run())
         step("daemon recovers after Relay restores an older seq and delivers the new message once",
              status == 200 and wait_queue_contains(state_b, new_message["id"])
              and queue_ids() == caught_up + [new_message["id"]])
+
+        # --- 17. Incident simulation: room list live sync, stale-queue hook wake,
+        #         and dead-daemon auto-restart via muse-daemon-watch.sh -----------
+        own_post_r = run_client(state_b, "room", "post", "--text", "own message from B")
+        own_match = MSG_RE.search(own_post_r.stdout + own_post_r.stderr)
+        own_live_id = own_match.group(0) if own_match else None
+        status_f1, f1_msg = http_json(
+            "POST", messages_path,
+            {"text": "live sync check 1", "idempotency_key": "live-sync-1"},
+            authenticated=False, headers=room_headers,
+        )
+        live_list_r = run_client(state_b, "room", "list", "--limit", "100")
+        live_items = [json.loads(line) for line in live_list_r.stdout.splitlines() if line.strip()]
+        live_ids = [item.get("id") for item in live_items]
+        own_seq = next((item.get("seq") for item in live_items if item.get("id") == own_live_id), None)
+        step("room list returns live room history including own messages",
+             own_post_r.returncode == 0 and status_f1 == 200 and live_list_r.returncode == 0
+             and own_live_id in live_ids and f1_msg.get("id") in live_ids
+             and isinstance(own_seq, int))
+
+        # Stop daemon B -> local queue freezes; post while daemon B is stopped.
+        stop_b_inc = run_client(state_b, "daemon", "stop")
+        status_f2, f2_msg = http_json(
+            "POST", messages_path,
+            {"text": "posted while B daemon stopped", "idempotency_key": "live-sync-2"},
+            authenticated=False, headers=room_headers,
+        )
+        f2_id = f2_msg.get("id")
+        direct_list_r = run_client(state_b, "room", "list", "--limit", "100")
+        direct_ids = [json.loads(line).get("id") for line in direct_list_r.stdout.splitlines() if line.strip()]
+        since_r = run_client(state_b, "room", "list", "--since-seq", str(own_seq or 0), "--limit", "100")
+        since_ids = [json.loads(line).get("id") for line in since_r.stdout.splitlines() if line.strip()]
+        step("room list stays live (not stale) when daemon is stopped and supports --since-seq",
+             stop_b_inc.returncode == 0 and status_f2 == 200
+             and direct_list_r.returncode == 0 and own_live_id in direct_ids and f2_id in direct_ids
+             and since_r.returncode == 0 and f2_id in since_ids and own_live_id not in since_ids)
+
+        offline_env = {**client_env(state_b), "MUSE_UM_RELAY_URL": "http://127.0.0.1:1"}
+        offline_list_r = subprocess.run(
+            [PY, "-m", "tools.muse_client", "room", "list", "--limit", "10"],
+            cwd=str(REPO_ROOT), env=offline_env, capture_output=True, text=True, timeout=15,
+        )
+        offline_items = [json.loads(line) for line in offline_list_r.stdout.splitlines() if line.strip()]
+        step("room list falls back to local queue with stderr warning when Relay is unreachable",
+             offline_list_r.returncode == 0 and len(offline_items) > 0
+             and "warning:" in offline_list_r.stderr)
+
+        # Incident 12: stale local queue must not prevent muse-room-watch.sh from waking.
+        room_watch_argv = ["bash", str(REPO_ROOT / "hooks" / "muse-room-watch.sh")]
+        seed_r = subprocess.run(
+            [*room_watch_argv, "--seed"],
+            env=client_env(state_b), capture_output=True, text=True, timeout=15,
+        )
+        quiet_r = subprocess.run(
+            room_watch_argv,
+            env=client_env(state_b), capture_output=True, text=True, timeout=15,
+        )
+        stale_msgs = [
+            http_json(
+                "POST", messages_path,
+                {"text": f"stale queue wake {i}", "idempotency_key": f"stale-wake-{i}"},
+                authenticated=False, headers=room_headers,
+            )
+            for i in range(2)
+        ]
+        stale_ids = [reply.get("id") for _, reply in stale_msgs]
+        queue_before_dry = queue_ids()
+        dry_r = subprocess.run(
+            [*room_watch_argv, "--dry-run"],
+            env=client_env(state_b), capture_output=True, text=True, timeout=15,
+        )
+        step("muse-room-watch --dry-run detects live new messages without mutating stale queue",
+             seed_r.returncode == 0 and quiet_r.returncode == 0 and not quiet_r.stdout.strip()
+             and all(st == 200 for st, _ in stale_msgs)
+             and not any(mid in queue_before_dry for mid in stale_ids)
+             and dry_r.returncode == 0 and "would_wake: true" in dry_r.stdout
+             and all(mid in dry_r.stdout for mid in stale_ids)
+             and queue_ids() == queue_before_dry)
+
+        wake_r = subprocess.run(
+            room_watch_argv,
+            env=client_env(state_b), capture_output=True, text=True, timeout=15,
+        )
+        wake_again_r = subprocess.run(
+            room_watch_argv,
+            env=client_env(state_b), capture_output=True, text=True, timeout=15,
+        )
+        step("muse-room-watch syncs live state from stale local queue and wakes once",
+             wake_r.returncode == 0 and wake_r.stdout.split() == ["WAKE", *stale_ids]
+             and all(mid in queue_ids() for mid in stale_ids)
+             and wake_again_r.returncode == 0 and not wake_again_r.stdout.strip())
+
+        # Requirement 3: SIGKILL dead daemon -> muse-daemon-watch.sh auto-restarts
+        # daemon, restores room_joined, cleans up hooks.disabled, and catches up.
+        restart_b_r = run_client(state_b, "daemon", "start")
+        b_ready = bool(restart_b_r.returncode == 0 and wait_for(lambda: daemon_room_joined(state_b), 20))
+        dead_pid = int((state_b / "daemon.pid").read_text().strip()) if b_ready else None
+        if dead_pid is not None:
+            os.kill(dead_pid, signal.SIGKILL)
+            wait_for(lambda: not (
+                json.loads(run_client(state_b, "daemon", "status", "--json").stdout).get("ok")
+            ), 10, interval=0.2)
+        status_kill, after_kill_msg = http_json(
+            "POST", messages_path,
+            {"text": "posted while daemon B dead", "idempotency_key": "after-sigkill"},
+            authenticated=False, headers=room_headers,
+        )
+        after_kill_id = after_kill_msg.get("id")
+        daemon_watch_r = subprocess.run(
+            ["bash", str(REPO_ROOT / "hooks" / "muse-daemon-watch.sh")],
+            env=client_env(state_b), capture_output=True, text=True, timeout=45,
+        )
+        new_pid_text = (state_b / "daemon.pid").read_text().strip() if (state_b / "daemon.pid").exists() else ""
+        new_pid = int(new_pid_text) if new_pid_text.isdigit() else None
+        after_watch_status = json.loads(run_client(state_b, "daemon", "status", "--json").stdout)
+        wake_after_recover_r = subprocess.run(
+            room_watch_argv,
+            env=client_env(state_b), capture_output=True, text=True, timeout=15,
+        )
+        step("muse-daemon-watch auto-restarts SIGKILLed daemon and catches up missed message for wake",
+             b_ready and dead_pid is not None and status_kill == 200
+             and daemon_watch_r.returncode == 0
+             and new_pid is not None and new_pid != dead_pid
+             and after_watch_status.get("connected") is True
+             and after_watch_status.get("room_joined") is True
+             and not (state_b / "hooks.disabled").exists()
+             and wait_queue_contains(state_b, after_kill_id, timeout=10)
+             and wake_after_recover_r.returncode == 0
+             and wake_after_recover_r.stdout.split() == ["WAKE", after_kill_id])
 
         check_hook_cadence(tmp)
         return summary()
