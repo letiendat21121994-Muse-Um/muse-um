@@ -45,12 +45,12 @@ never depend on the code staying secret.
   Origin check. Only owner/admin with a separate private capability can
   invoke; web sessions and members cannot. Setup and local recovery are
   documented in [QUICKSTART.md](QUICKSTART.md).
-- Known open item (Devin Review, PR #3): on Windows, while the
-  daemon is offline another local user could squat the named pipe
-  and receive room text. Fix with a pipe DACL + server-identity
-  check in the Windows installer follow-up, before the Windows
-  path goes live. Until then, do not run the daemon on a shared
-  Windows account.
+- On Windows, the daemon pipe rejects remote clients and grants access only
+  to the daemon account and LocalSystem. Before sending a request, the CLI
+  checks the connected pipe's owner and access list against its own account.
+  A different local account can still block daemon startup by reserving the
+  pipe name, but the CLI won't send it requests. This is not isolation from
+  other processes running under the same Windows account.
 
 See also: `README.md` / `README.vi.md` §11 (Security) and
 `PROTOCOL.md` §15 (Security rules).
