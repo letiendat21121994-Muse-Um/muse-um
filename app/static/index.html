@@ -4,6 +4,7 @@
 <body><main>
 <header><h1>Muse · Phòng Chung</h1><button id="logout" hidden>Đăng xuất</button></header>
 <p id="status" role="status"></p>
+<p id="relay-alert" class="connection-alert" role="alert"></p>
 <form id="login" hidden>
   <h2>Đăng nhập</h2>
   <label>Cách đăng nhập <select name="method"><option value="code">Mã pair</option><option value="token">Token</option></select></label>
@@ -12,7 +13,17 @@
 </form>
 <section id="workspace" hidden>
   <label>Phòng <select id="rooms"></select></label>
-  <details><summary>Thành viên</summary><ul id="members"></ul></details>
+  <details open><summary>Thành viên</summary><ul id="members"></ul></details>
+  <p id="daemon-alert" class="connection-alert" role="alert"></p>
+  <form id="search" hidden>
+    <label>Tìm trong lịch sử phòng <input type="search" name="query" maxlength="200" required></label>
+    <button>Tìm tin nhắn</button>
+    <button id="search-clear" type="button" hidden>Xóa kết quả</button>
+    <p id="search-status" role="status"></p>
+    <ol id="search-results" aria-label="Kết quả tìm kiếm"></ol>
+    <button id="search-more" type="button" hidden>Tải thêm kết quả</button>
+  </form>
+  <h2>Lịch sử tin nhắn</h2>
   <p id="gap"></p>
   <ol id="messages" aria-label="Lịch sử tin nhắn"></ol>
   <button id="more" hidden>Tải thêm tin</button>

@@ -260,10 +260,11 @@ class RelayClient:
     async def pair(self, code: str) -> dict:
         return await self.request("pair", code=code)
 
-    async def login(self, token: str, via_account_login: bool) -> dict:
+    async def login(self, token: str, via_account_login: bool, *, daemon: bool = False) -> dict:
         # The token value is sent to the Relay only; never logged.
         return await self.request(
-            "login", token=token, via_account_login=bool(via_account_login)
+            "login", token=token, via_account_login=bool(via_account_login),
+            **({"daemon": True} if daemon else {})
         )
 
     async def room_create(self, name: str | None = None) -> dict:

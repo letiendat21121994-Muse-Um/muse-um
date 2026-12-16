@@ -228,7 +228,7 @@ class Daemon:
                 "no saved account token; run 'pair' or 'login' first",
             )
         assert self.client is not None
-        result = await self.client.login(token, via_account_login=True)
+        result = await self.client.login(token, via_account_login=True, daemon=True)
         self.session_id = result.get("session_id")
         if self.account_id != result.get("account_id"):
             self._live_messages.clear()

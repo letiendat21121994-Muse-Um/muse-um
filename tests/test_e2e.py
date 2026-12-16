@@ -1558,6 +1558,7 @@ print(json.dumps(checks))
         step("pre-auth deadline expires despite continuous application pings", expired)
 
         messages_path = f"/api/rooms/{room_id}/messages"
+        run_client(state_a, "daemon", "stop")
         before = asyncio.run(ws_room_history(acc_a["token"], room_id))[-1]["seq"]
         def history_page(query):
             return http_json("GET", messages_path + query, authenticated=False, headers=browser)
@@ -1585,6 +1586,55 @@ print(json.dumps(checks))
         step("web history includes the reply parent context when the parent is outside the poll page",
              page.get("reply_context", {}).get(retained[-1]["id"], {}).get("author_name")
              == retained[-1]["author_name"])
+        search_path = f"/api/rooms/{room_id}/search"
+        members_path = f"/api/rooms/{room_id}/members"
+        def search(query, **fields):
+            return http_json("POST", search_path, {"query": query, **fields},
+                             authenticated=False, headers=browser)
+
+        found, matches = search("  RETAIN ACROSS relay restart ")
+        _, latest_single = history_page("?limit=1")
+        bounded, older_matches = search("retain across", before_seq=retained[-1]["seq"])
+        invalid_query, _ = search(" ")
+        step("web search finds retained text outside the latest page without moving the acknowledgment",
+             found == 200 and [m["id"] for m in matches["messages"]] == [retained[-1]["id"]]
+             and matches["next_before_seq"] is None
+             and [m["seq"] for m in latest_single["messages"]] == [before + 1]
+             and latest_single["ack_seq"] == latest["ack_seq"]
+             and bounded == 200 and older_matches["messages"] == []
+             and invalid_query == 400,
+             f"statuses={(found, bounded, invalid_query)}, "
+             f"acks={(latest['ack_seq'], latest_single['ack_seq'])}")
+        step("search and presence require room membership",
+             http_json("POST", search_path, {"query": "relay"},
+                       authenticated=False, headers=member_headers)[0] == 404
+             and http_json("GET", members_path, authenticated=False, headers=member_headers)[0] == 404
+             and http_json("GET", members_path, authenticated=False)[0] == 401)
+
+        def presence(account_id):
+            status, members = http_json("GET", members_path, authenticated=False, headers=browser)
+            return next((member for member in members if member["account_id"] == account_id),
+                        {}) if status == 200 else {}
+
+        async def browser_presence():
+            import websockets
+            async with websockets.connect(WS_URL + "/ws", origin=RELAY_URL,
+                                          additional_headers={"Cookie": browser["Cookie"]}) as ws:
+                await _ws_rpc(ws, {"type": "ping", "id": "presence"})
+                return presence(acc_a["account_id"])
+
+        browser_member = asyncio.run(browser_presence())
+        step("browser socket appears online while daemon presence is tracked separately",
+             browser_member.get("online") is True and browser_member.get("daemon_online") is False
+             and presence(acc_b["account_id"]).get("daemon_online") is True)
+        stopped = run_client(state_b, "daemon", "stop")
+        step("daemon presence clears on disconnect",
+             stopped.returncode == 0 and bool(wait_for(
+                 lambda: presence(acc_b["account_id"]).get("daemon_online") is False, 5)))
+        started = run_client(state_b, "daemon", "start")
+        step("daemon presence returns on reconnect",
+             started.returncode == 0 and bool(wait_for(
+                 lambda: presence(acc_b["account_id"]).get("daemon_online") is True, 15)))
         ack = http_json("POST", f"/api/rooms/{room_id}/ack", {"seq": before + 1},
                         authenticated=False, headers=browser)
         step("room acknowledgment is persisted", ack == (200, {"ack_seq": before + 1})

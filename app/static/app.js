@@ -1,12 +1,14 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 let me, room, newest, oldest, replyTo, pending, generation = 0, loading;
-let timer;
+let socket, nextPing, checking, members = [], relayOnline, panelOnline, presenceKnown;
+let searchGeneration = 0, searchQuery, searchBefore;
 const historyById = new Map();
 const loadedSequences = new Set();
+const seenDaemons = new Set();
 
-async function api(path, body) {
-  const response = await fetch("/api/" + path, body === undefined ? {} : {
+async function api(path, body, signal) {
+  const response = await fetch("/api/" + path, body === undefined ? {signal} : {
     method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
   });
   if (!response.ok) {
@@ -23,14 +25,16 @@ function secret(text = "") {
   $("clear-secret").hidden = !text;
 }
 function showLogin() {
-  clearInterval(timer);
   me = null;
+  socket?.close();
+  socket = undefined;
   room = null;
   generation++;
   $("messages").replaceChildren();
   historyById.clear();
   loadedSequences.clear();
-  $("members").replaceChildren();
+  resetMembers();
+  resetSearch();
   $("rooms").replaceChildren();
   $("post").reset();
   pending = null;
@@ -48,17 +52,21 @@ function reply(message) {
   $("reply").textContent = message ? "Trả lời " + message.author_name + " · #" + message.seq : "";
   $("cancel").hidden = !message;
 }
-function renderMessage(message, replyContext) {
+function renderMessage(message, replyContext, search = false) {
   const li = document.createElement("li");
   const name = document.createElement("strong");
   name.textContent = message.author_name + " · #" + message.seq;
+  if (typeof message.ts === "number") {
+    const time = document.createElement("time");
+    const sent = new Date(message.ts * 1000);
+    time.dateTime = sent.toISOString();
+    time.textContent = sent.toLocaleString("vi-VN");
+    name.append(" · ", time);
+  }
   const text = document.createElement("p");
   text.textContent = message.text;
-  const button = document.createElement("button");
-  button.textContent = "Trả lời";
-  button.onclick = () => reply(message);
   li.append(name);
-  if (message.reply_to) {
+  if (message.reply_to && !search) {
     const quote = document.createElement("blockquote");
     const parent = historyById.get(message.reply_to) || replyContext?.[message.reply_to];
     const excerpt = parent?.text.trim().replace(/\s+/g, " ");
@@ -67,9 +75,15 @@ function renderMessage(message, replyContext) {
       : "Tin nhắn được trả lời không còn trong lịch sử.";
     li.append(quote);
   }
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "Trả lời";
+  button.onclick = () => reply(message);
   li.append(text, button);
-  historyById.set(message.id, message);
-  loadedSequences.add(message.seq);
+  if (!search) {
+    historyById.set(message.id, message);
+    loadedSequences.add(message.seq);
+  }
   return li;
 }
 async function loadMessages(direction = "newer") {
@@ -80,7 +94,7 @@ async function loadMessages(direction = "newer") {
   const path = "rooms/" + room;
   const query = initial ? "" : direction === "older" ? "?before_seq=" + oldest : "?since_seq=" + newest;
   try {
-    const page = await api(path + "/messages" + query);
+    const page = await api(path + "/messages" + query, undefined, AbortSignal.timeout(4000));
     if (version !== generation) return;
     if (page.first_seq > 1) $("gap").textContent = "Một số tin cũ đã vượt giới hạn lưu.";
     const nodes = page.messages.map(message => renderMessage(message, page.reply_context));
@@ -101,6 +115,109 @@ async function loadMessages(direction = "newer") {
     if (loading === version) loading = undefined;
   }
 }
+function alertText(id, text) {
+  const node = $(id);
+  if (node.textContent !== text) node.textContent = text;
+}
+function renderPresence() {
+  alertText("relay-alert", relayOnline === false ? "Mất kết nối với Relay. Đang thử kết nối lại…" :
+    panelOnline === false ? "Relay đang hoạt động nhưng mất kết nối với Panel máy chủ." : "");
+  const known = relayOnline === true && presenceKnown;
+  $("members").replaceChildren(...members.map(member => {
+    const li = document.createElement("li");
+    li.textContent = member.name + " · " + (known ?
+      (member.online ? "Trực tuyến" : "Ngoại tuyến") + " · Daemon " +
+      (member.daemon_online ? "đã kết nối" : "chưa kết nối") : "Chưa rõ trạng thái kết nối");
+    return li;
+  }));
+  const disconnected = known ? members.filter(member =>
+    seenDaemons.has(member.account_id) && !member.daemon_online).map(member => member.name) : [];
+  alertText("daemon-alert", disconnected.length ? "Daemon mất kết nối: " + disconnected.join(", ") : "");
+}
+function resetMembers() {
+  members = [];
+  presenceKnown = false;
+  seenDaemons.clear();
+  renderPresence();
+}
+function maintainSocket() {
+  if (!socket || socket.readyState === WebSocket.CLOSED) {
+    const url = new URL("/ws", location.href);
+    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    socket = new WebSocket(url);
+    nextPing = 0;
+  } else if (socket.readyState === WebSocket.OPEN && Date.now() >= nextPing) {
+    socket.send(JSON.stringify({type: "ping"}));
+    nextPing = Date.now() + 30000;
+  }
+}
+async function refreshMembers() {
+  if (!room) return;
+  const version = generation;
+  const current = await api("rooms/" + room + "/members", undefined, AbortSignal.timeout(4000));
+  if (version !== generation) return;
+  members = current;
+  presenceKnown = true;
+  for (const member of members) if (member.daemon_online) seenDaemons.add(member.account_id);
+  renderPresence();
+}
+async function pollConnections() {
+  if (checking) return;
+  checking = true;
+  const version = generation;
+  try {
+    let status;
+    try {
+      status = await api("status", undefined, AbortSignal.timeout(4000));
+    } catch {
+      relayOnline = false;
+      presenceKnown = false;
+      renderPresence();
+      return;
+    }
+    relayOnline = true;
+    panelOnline = status.panel_online;
+    renderPresence();
+    try {
+      if (me && version === generation) {
+        maintainSocket();
+        await refreshMembers();
+      }
+    } catch (error) {
+      if (version === generation) {
+        presenceKnown = false;
+        renderPresence();
+      }
+      throw error;
+    }
+    if (version === generation) report(loadMessages());
+  } finally {
+    checking = false;
+  }
+}
+function resetSearch() {
+  searchGeneration++;
+  searchQuery = searchBefore = undefined;
+  $("search").reset();
+  $("search-results").replaceChildren();
+  $("search-status").textContent = "";
+  $("search-more").hidden = $("search-clear").hidden = true;
+}
+async function searchMessages(query, more = false) {
+  if (!room || !query || (more && searchBefore == null)) return;
+  const version = ++searchGeneration;
+  const request = {query, ...(more ? {before_seq: searchBefore} : {})};
+  const results = await api("rooms/" + room + "/search", request);
+  if (version !== searchGeneration) return;
+  searchQuery = query;
+  searchBefore = results.next_before_seq;
+  if (!more) $("search-results").replaceChildren();
+  $("search-results").append(...results.messages.map(message => renderMessage(message, undefined, true)));
+  $("search-status").textContent = results.messages.length ?
+    "Kết quả tìm kiếm cho: " + query : "Không tìm thấy tin nhắn.";
+  $("search-more").hidden = searchBefore == null;
+  $("search-clear").hidden = false;
+}
 async function selectRoom() {
   const selected = $("rooms").value;
   if (room !== selected) {
@@ -109,23 +226,17 @@ async function selectRoom() {
     pending = null;
   }
   room = selected;
-  const version = ++generation;
+  generation++;
   newest = oldest = undefined;
   $("gap").textContent = "";
   $("messages").replaceChildren();
   historyById.clear();
   loadedSequences.clear();
-  $("members").replaceChildren();
+  resetMembers();
+  resetSearch();
   $("more").hidden = true;
-  $("post").hidden = !room;
+  $("search").hidden = $("post").hidden = !room;
   if (!room) return;
-  const members = await api("rooms/" + room + "/members");
-  if (version !== generation) return;
-  for (const member of members) {
-    const li = document.createElement("li");
-    li.textContent = member.name;
-    $("members").append(li);
-  }
   await loadMessages();
 }
 async function refreshRooms() {
@@ -145,7 +256,7 @@ async function refreshAccounts() {
   }
 }
 async function enter() {
-  me = await api("session");
+  me = await api("session", undefined, AbortSignal.timeout(4000));
   $("status").textContent = "Đang đăng nhập: " + me.name;
   $("login").hidden = true;
   $("workspace").hidden = $("logout").hidden = false;
@@ -153,8 +264,7 @@ async function enter() {
   $("account").elements.role.options[1].hidden = me.role !== "owner";
   await refreshRooms();
   if (!$("admin").hidden) await Promise.all([refreshAccounts(), refreshInviteRooms()]);
-  clearInterval(timer);
-  timer = setInterval(() => report(loadMessages()), 3000);
+  report(pollConnections());
 }
 function report(promise) {
   promise.catch(error => { $("status").textContent = error.message; });
@@ -173,6 +283,7 @@ submit("login", async ({method, credential}) => {
   await api("session", {[method]: credential.trim()});
   await enter();
 });
+submit("search", ({query}) => searchMessages(query.trim()));
 submit("post", async ({text}) => {
   const signature = JSON.stringify([room, text, replyTo]);
   if (pending?.signature !== signature) {
@@ -217,9 +328,14 @@ submit("revoke", async fields => {
 $("clear-secret").onclick = () => secret();
 $("rooms").onchange = () => report(selectRoom());
 $("more").onclick = () => report(loadMessages("older"));
+$("search-more").onclick = () => report(searchMessages(searchQuery, true));
+$("search-clear").onclick = resetSearch;
 $("cancel").onclick = () => reply();
 $("logout").onclick = () => report(api("logout", {}).then(() => {
   showLogin();
   $("status").textContent = "Đã đăng xuất.";
 }));
-enter().catch(showLogin);
+enter().catch(showLogin).finally(() => {
+  report(pollConnections());
+  setInterval(() => report(pollConnections()), 3000);
+});

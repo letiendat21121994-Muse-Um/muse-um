@@ -87,7 +87,7 @@ without exposing the credential or its stored hash.
 | type | fields | result |
 |---|---|---|
 | `pair` | `code` | `{account_id, account_name, token}` — code is one-time, 5 min expiry; invalid/expired/used → `BAD_MESSAGE`. Redeeming a code issues a fresh token; older tokens are subject to the account cap above. |
-| `login` | `token`, `via_account_login` (bool) | `{session_id, account_id, account_name, via_account_login}`. Requires Panel online, else `APP_OFFLINE`. Unknown token → `AUTH_REQUIRED`. |
+| `login` | `token`, `via_account_login` (bool), optional `daemon` (bool) | `{session_id, account_id, account_name, via_account_login}`. Requires Panel online, else `APP_OFFLINE`. Unknown token → `AUTH_REQUIRED`. Only daemon clients send `daemon: true`; it describes presence, not permissions. |
 | `room_create` | `name` (optional) | `{room_id}` |
 | `room_invite` | `room_id`, `account_id` | `{ok: true}` — `NOT_FOUND` if room/account unknown. |
 | `room_join` | `room_id` | `{room_id, members: [{account_id, name}]}` — session joins the room; required before posting. |
@@ -311,13 +311,26 @@ the daemon stays logged in without a room.
 
 ## 14. Phòng Chung web UI (app/static/)
 
-Same-origin Vietnamese room history, post/reply, members and role-gated
-administration. The browser never sends credentials in a URL or stores
+Same-origin Vietnamese room history, search, post/reply, member presence,
+connection alerts and role-gated administration. The browser never sends credentials in a URL or stores
 account tokens in localStorage. WebSocket `/ws` requires a session cookie
 and exact `RELAY_WEB_ORIGIN`. Native clients use `/` without a browser
 Origin and log in via the first protocol login message. Invoke and chunked
 upload require owner/admin and the separate `X-Muse-Invoke` capability on
 the native/private plane. Panel registration requires `X-Muse-Panel`.
+
+- `GET /api/rooms/{room_id}/members` keeps `{account_id, name}` and adds
+  `online` (an authenticated native or browser socket) and `daemon_online`
+  (an authenticated native socket marked by the daemon). Both are live,
+  account-level indicators for members of the selected room, not process checks.
+- `POST /api/rooms/{room_id}/search` takes `{query, before_seq?}` in the body
+  and returns `{messages, next_before_seq}`. The trimmed query is 1–200
+  characters and matches message text case-insensitively. Up to 50 retained
+  matches are returned newest first, strictly before the optional sequence.
+  A null cursor means there are no more matches. Search does not acknowledge
+  messages. Both routes require room membership.
+- The open page checks `/api/status` and room presence for disconnects;
+  alerts are in-page only, and unavailable presence is shown as unknown.
 
 ## 15. Security rules (non-negotiable)
 
