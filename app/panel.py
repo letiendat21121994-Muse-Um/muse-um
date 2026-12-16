@@ -765,11 +765,14 @@ async def main_async() -> int:
     if not panel_key:
         log.error("RELAY_PANEL_KEY is required")
         return 2
+    connect_host = os.environ.get("MUSE_UM_PANEL_CONNECT_HOST")
+    connect_options = {"host": connect_host, "proxy": None} if connect_host else {}
     while True:
         try:
             async with websockets.connect(ws_url,
                                           max_size=MAX_FRAME,
-                                          additional_headers={"X-Muse-Panel": panel_key}) as ws:
+                                          additional_headers={"X-Muse-Panel": panel_key},
+                                          **connect_options) as ws:
                 session = PanelSession(ws, sandbox, name)
                 await session.hello()
                 if ever_connected:

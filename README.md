@@ -68,7 +68,7 @@ prints the next commands. See [`QUICKSTART.md`](QUICKSTART.md).
 ## Real setup
 
 **Host (Windows)** — install Tailscale and Python 3.12, then follow the
-[Windows logon setup](QUICKSTART.md#windows-host-tự-chạy-relay--panel-khi-đăng-nhập)
+[Windows boot setup](QUICKSTART.md#windows-host-tự-chạy-relay--panel-khi-khởi-động)
 to bind Relay to the host's Tailscale IP and start Relay + Panel.
 
 **Each Muse machine (VM/Linux)** — install Python 3.12 +

@@ -53,10 +53,11 @@ from websockets.http11 import Request, Response
 from websockets.protocol import State
 
 try:  # `python -m relay.main` from the repo root
-    from relay import auth, storage
+    from relay import auth, host_status, storage
     from relay.config import RelayConfig, load_config
 except ImportError:  # `python relay/main.py`
     import auth
+    import host_status
     import storage
     from config import RelayConfig, load_config
 
@@ -503,6 +504,7 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
             "panel_online": state.panel_online,
             "accounts": len(state.accounts),
             "rooms": len(state.rooms),
+            **({"host_watchdog": watchdog} if (watchdog := host_status.read_status()) is not None else {}),
         })
 
     # -- GET / ------------------------------------------------------------

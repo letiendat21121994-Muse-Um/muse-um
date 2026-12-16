@@ -3,11 +3,11 @@
 ## Bật sao lưu tự động
 
 Đăng nhập bằng tài khoản Windows chạy Relay. Hoàn thành
-[Windows Quickstart](../QUICKSTART.md#windows-host-tự-chạy-relay--panel-khi-đăng-nhập),
-bao gồm bootstrap để tạo state, rồi chạy lại `windows-autostart.ps1`
-nếu đã đăng ký Relay và Panel trước đây. Task `Muse-UM Backup` chạy lúc
+[Windows Quickstart](../QUICKSTART.md#windows-host-tự-chạy-relay--panel-khi-khởi-động),
+bao gồm bootstrap để tạo state và đăng ký các task bằng `windows-autostart.bat`.
+Task `Muse-UM Backup` chạy lúc
 **03:00 giờ địa phương** và lúc tài khoản này đăng nhập. Task sử dụng phiên
-đăng nhập tương tác như Relay, không chạy khi tài khoản đã đăng xuất; khi
+đăng nhập tương tác, không chạy khi tài khoản đã đăng xuất; khi
 đăng nhập lại, task sao lưu cho ngày hiện tại, không tạo bản cho các ngày đã bỏ lỡ.
 
 ```powershell
@@ -16,6 +16,7 @@ Start-ScheduledTask -TaskName 'Muse-UM Backup'
 Get-ScheduledTaskInfo -TaskName 'Muse-UM Backup'
 # Nếu lỗi, chạy trực tiếp từ repo để xem chẩn đoán không chứa dữ liệu sao lưu:
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\windows-autostart.ps1 -Mode Backup
+Get-Content -LiteralPath .\windows-backup-launcher.log -Tail 20
 ```
 
 - Bản sao lưu nằm ngoài repo tại `%LOCALAPPDATA%\Muse-UM-Backups\daily-YYYY-MM-DD`.
@@ -53,8 +54,8 @@ giữ bản lỗi để điều tra và thử ngày trước; không chép bản
 
 ## Khôi phục thật
 
-1. Chọn ngày đã kiểm chứng. Tạm vô hiệu hóa task Backup, dừng Panel và Relay
-   (kể cả bản chạy thủ công), và giữ bản riêng tư của các file hiện tại nếu
+1. Chọn ngày đã kiểm chứng. Tạm vô hiệu hóa task Backup, dừng task
+   `Muse-UM Watchdog` và mọi bản Panel/Relay chạy thủ công. Giữ bản riêng tư của các file hiện tại nếu
    còn đọc được. Không chạy bootstrap song song với Relay.
 2. Từ thư mục `daily-YYYY-MM-DD` đã chọn, chép `windows-host.json` về thư mục
    repo, và `relay-state.json` về đường dẫn `RELAY_STATE_FILE` trong cấu hình
@@ -67,7 +68,7 @@ giữ bản lỗi để điều tra và thử ngày trước; không chép bản
    cho file đang chạy.
 3. Xác nhận địa chỉ/URL Tailnet hiện tại và chứng chỉ còn hạn, khớp tên DNS.
    Giữ nguyên giới hạn truy cập Tailnet; không bật Funnel hay chuyển tiếp
-   cổng. Khởi động các task Relay và Panel, kiểm tra `/health` và
+   cổng. Khởi động task `Muse-UM Watchdog`, kiểm tra `/health` và
    `panel_online: true`, rồi đăng nhập kiểm tra phòng, thành viên và lịch sử.
    Phiên web/mã pair không được lưu; cần đăng nhập lại. Snapshot cũ cũng
    có thể hoàn tác lần thu hồi tài khoản/token sau ngày sao lưu; rà soát và

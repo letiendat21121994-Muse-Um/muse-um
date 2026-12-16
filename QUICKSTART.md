@@ -3,15 +3,14 @@
 Chạy Relay + Panel + 2 client demo ngay trên máy này (không cần máy host
 Windows, không cần Tailscale).
 
-## Windows host: tự chạy Relay + Panel khi đăng nhập
+## Windows host: tự chạy Relay + Panel khi khởi động
 
 Sau khi bản thay đổi được duyệt, cài Python 3.12+ và đăng nhập Tailscale trên
-Windows host. Mở **Windows PowerShell** bằng tài khoản sẽ dùng để đăng nhập
-máy, rồi chạy từ thư mục repo:
+Windows host. Bật **Run Unattended** trong Tailscale để mạng sẵn sàng trước
+logon. Mở **Windows PowerShell (Run as Administrator)** bằng tài khoản sẽ chạy
+host, rồi chạy từ thư mục repo:
 
 ```powershell
-py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 Copy-Item windows-host.example.json windows-host.json
 tailscale ip -4
 notepad windows-host.json
@@ -29,7 +28,11 @@ State chỉ được lưu từ khi chạy phiên bản này; không thể khôi 
 
 ### Bootstrap owner/admin và mở Phòng Chung trên Chrome
 
-Dừng Relay trước khi bootstrap hoặc recovery (hai tiến trình không được cùng ghi
+Nếu cần bootstrap trước khi đăng ký watchdog, tạo môi trường một lần:
+`py -3 -m venv .venv` rồi chạy
+`.\.venv\Scripts\python.exe -m pip install -r requirements.txt`.
+
+Dừng task `Muse-UM Watchdog` trước khi bootstrap hoặc recovery (hai tiến trình không được cùng ghi
 state). Nếu config Windows đặt `RELAY_STATE_FILE`, đặt biến đó trong PowerShell
 trỏ đến **cùng file** trước khi chạy:
 
@@ -39,9 +42,9 @@ trỏ đến **cùng file** trước khi chạy:
 ```
 
 Lưu account ID và token vào password manager; token chỉ hiện một lần. Nếu mất
-quyền, dừng task Relay, chạy `python -m relay.bootstrap owner --recover <account-id>`
+quyền, dừng task `Muse-UM Watchdog`, chạy `python -m relay.bootstrap owner --recover <account-id>`
 (hoặc dùng `admin` cho tài khoản admin) trên host với quyền ghi state, rồi chạy
-lại Relay. Recovery thay token cũ và giữ membership/lịch sử.
+lại watchdog. Recovery thay token cũ và giữ membership/lịch sử.
 
 Trong config local, đặt `RELAY_WEB_ORIGIN` bằng URL HTTPS chính xác dùng trên
 Chrome (kèm port nếu không phải 443), `RELAY_TLS_CERT` và `RELAY_TLS_KEY` bằng
@@ -61,26 +64,35 @@ không có cờ Secure. Không bật Funnel, tunnel hoặc port-forward.
 ```powershell
 # Nếu lấy repo từ ZIP GitHub: kiểm tra nội dung script trước rồi bỏ Mark of the Web.
 Unblock-File -LiteralPath .\windows-autostart.ps1
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\windows-autostart.ps1
-# Chạy thử ngay sau khi đã dừng Relay/Panel chạy thủ công:
-Start-ScheduledTask -TaskName 'Muse-UM Relay'
-Start-ScheduledTask -TaskName 'Muse-UM Panel'
+# Dừng Relay/Panel chạy thủ công trước khi cài watchdog.
+.\windows-autostart.bat
 # Sau khi đã bootstrap hoặc Relay đã tạo file state:
 Start-ScheduledTask -TaskName 'Muse-UM Backup'
 ```
 
-Hai task chạy ở lần **đăng nhập Windows** tiếp theo, không chạy trước logon.
-Task chạy ẩn; không cần giữ cửa sổ PowerShell đang mở.
-Relay sẽ được Task Scheduler thử lại nếu Tailscale chưa sẵn sàng; Panel tự
-reconnect. Kiểm tra `<MUSE_UM_RELAY_URL>/health` trả 200 và
-`panel_online: true`; khi cần xem `windows-relay.log` / `windows-panel.log`.
-Dừng hoặc gỡ các task trong Task Scheduler nếu không muốn chạy nữa.
+Launcher tạo `.venv` nếu thiếu, kiểm tra dependencies và config, tắt hai task
+Relay/Panel cũ rồi chạy `Muse-UM Watchdog`. Task chạy ẩn từ lúc **Windows
+boot**, không chờ logon; dùng file local (không dùng ổ mạng hay file mã hoá
+EFS) vì task chạy với quyền giới hạn, không lưu mật khẩu. Kiểm tra cấu hình
+riêng bằng `.\windows-autostart.bat -Mode Check` và xem `windows-launcher.log`.
+Watchdog kiểm tra bind và `/health`, tự khởi động lại Relay/Panel với backoff.
+Sau `WATCHDOG_ALERT_SECONDS` (mặc định 120 giây), nó ghi `ALERT` trong
+`windows-watchdog.log` và cập nhật `windows-watchdog-status.json` theo từng
+thành phần. Khi Relay truy cập được, `/health` trả thêm `host_watchdog`; khi
+Relay đang tắt, xem file local. Lỗi launcher lúc boot ghi vào
+`windows-watchdog-launcher.log`. Log từng tiến trình: `windows-relay.log` và
+`windows-panel.log`. Dừng/chạy lại bằng `Stop-ScheduledTask -TaskName
+'Muse-UM Watchdog'` / `Start-ScheduledTask -TaskName 'Muse-UM Watchdog'`.
 Chỉ cho phép các IP Tailscale đã duyệt qua firewall, không bind mọi
 interface và **không forward port 8000 ra Internet**.
 
-Task `Muse-UM Backup` chạy lúc 03:00 giờ Windows và khi đăng nhập, giữ
+Task `Muse-UM Backup` chạy lúc 03:00 giờ Windows (khi tài khoản đang
+đăng nhập) và khi đăng nhập, giữ
 14 ngày có bản sao lưu đã kiểm chứng. Xem [sao lưu và khôi phục host](docs/host-backup-restore.md)
 để kiểm tra task và diễn tập khôi phục mà không chạm Relay đang chạy.
+
+Test mô phỏng host sau khi cài dependencies:
+`.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_windows_host.py -v`.
 
 ## 1. Chạy demo
 

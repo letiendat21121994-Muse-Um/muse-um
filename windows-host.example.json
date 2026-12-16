@@ -6,5 +6,6 @@
   "RELAY_TLS_KEY": "<absolute path to host TLS private key>",
   "MUSE_UM_RELAY_URL": "https://<host-tailnet-DNS-name>:8000",
   "RELAY_PANEL_KEY": "<random Panel capability, 32 characters or more>",
-  "MUSE_UM_ROOT_DIR": "<absolute path to shared folder>"
+  "MUSE_UM_ROOT_DIR": "<absolute path to shared folder>",
+  "WATCHDOG_ALERT_SECONDS": 120
 }
