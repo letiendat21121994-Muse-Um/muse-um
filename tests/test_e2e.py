@@ -2031,6 +2031,27 @@ asyncio.run(asyncio.wait_for(main(), 25))
              f"paused={paused}, startup joined={joined_while_paused}, direct rc={direct_rc}, copies={copies}")
 
         check_hook_cadence(tmp)
+
+        fresh_state = tmp / "fresh-login"
+        fresh_state.mkdir()
+        shutil.copyfile(state_b / "daemon-status.json", fresh_state / "daemon-status.json")
+        fresh_login_env = {"MUSE_UM_ACCOUNT_TOKEN": acc_b["token"]}
+        fresh_login = run_client(fresh_state, "login", extra_env=fresh_login_env)
+        fresh_post = run_client(fresh_state, "room", "post", "--text", "must not reach previous room")
+        step("direct room post after fresh login requires join despite stale daemon status",
+             fresh_login.returncode == 0 and fresh_post.returncode != 0
+             and "no room joined" in fresh_post.stderr,
+             f"login rc={fresh_login.returncode}, post rc={fresh_post.returncode} {fresh_post.stderr.strip()}")
+        second_login = run_client(fresh_state, "login", extra_env=fresh_login_env)
+        recovered_history = run_client(fresh_state, "room", "list", "--limit", "100")
+        recovered_sync = run_client(fresh_state, "room", "sync")
+        fresh_session = json.loads((fresh_state / "session.json").read_text())
+        step("direct list and sync recover the last room without selecting it after login",
+             second_login.returncode == 0 and recovered_history.returncode == 0
+             and f2_id in recovered_history.stdout and recovered_sync.returncode == 0
+             and fresh_session.get("room_id") is None and fresh_session.get("last_room_id") is None,
+             f"list rc={recovered_history.returncode}, sync rc={recovered_sync.returncode}, "
+             f"room selected={bool(fresh_session.get('room_id'))}")
         return summary()
     finally:
         # Daemons first (clean shutdown via the CLI), then Relay/Panel.

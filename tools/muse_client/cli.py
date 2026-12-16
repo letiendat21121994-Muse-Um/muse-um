@@ -63,7 +63,9 @@ def _fail(message: str, code: int = 1) -> int:
 # Direct-WS fallback (used when the daemon is down; prefer daemon)
 # ---------------------------------------------------------------------
 
-async def _direct_login_client(relay_url: str, *, save: bool = True) -> RelayClient:
+async def _direct_login_client(
+    relay_url: str, *, save: bool = True, recover_room: bool = False
+) -> tuple[RelayClient, dict, str | None]:
     token = load_token()
     if token is None:
         raise RelayError("AUTH_REQUIRED", "no saved account token; run 'pair' or 'login' first")
@@ -74,14 +76,20 @@ async def _direct_login_client(relay_url: str, *, save: bool = True) -> RelayCli
     except Exception:
         await client.close()
         raise
-    session = load_session() or {}
-    room_id = session.get("room_id") or session.get("last_room_id") or _last_room(get_state_dir(), session)
+    saved = load_session()
+    valid_session = isinstance(saved, dict)
+    session = saved if valid_session else {}
+    selected_room = session.get("room_id") or session.get("last_room_id")
+    room_id = selected_room
+    if recover_room and not room_id:
+        room_id = _last_room(get_state_dir(), session)
+    persisted_room = selected_room if valid_session else room_id
     session.update(
         {
             "session_id": result.get("session_id"),
             "account_id": result.get("account_id"),
-            "room_id": room_id,
-            "last_room_id": room_id,
+            "room_id": persisted_room,
+            "last_room_id": persisted_room,
             "relay_url": relay_url,
         }
     )
@@ -92,16 +100,16 @@ async def _direct_login_client(relay_url: str, *, save: bool = True) -> RelayCli
             pass
     if save:
         save_session(session)
-    return client
+    return client, session, room_id
 
 
 async def _direct_room_op(command: str, **fields) -> dict:
     relay_url = require_relay_url()
     read_only = bool(fields.get("read_only", False))
-    client = await _direct_login_client(relay_url, save=not read_only)
+    client, session, room_id = await _direct_login_client(
+        relay_url, save=not read_only, recover_room=command in {"list", "sync"}
+    )
     try:
-        session = load_session() or {}
-        room_id = session.get("room_id") or session.get("last_room_id") or _last_room(get_state_dir(), session)
         if command == "list":
             if not room_id:
                 raise RelayError("BAD_MESSAGE", "no room joined; run 'room join' first")
