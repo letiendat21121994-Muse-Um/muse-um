@@ -7,6 +7,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -20,6 +21,8 @@ from tools.muse_client.connection import Route, RouteError
 from tools.muse_client.connection_setup import forwarder_unit, install_service, probe, select_route
 from tools.muse_client.daemon import Daemon
 from tools.muse_client.forwarder import Forwarder, _copy
+from tools.muse_client.state import append_queue, save_session
+from tools.muse_client.token_crypto import save_token
 
 
 class ConnectionTests(unittest.IsolatedAsyncioTestCase):
@@ -79,6 +82,34 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                         await select_route(self.relay_url.replace("http:", "https:"),
                                            mode, proxy, 8879, None, stages.append)
                     self.assertTrue(any(code in stage for stage in stages), stages)
+
+    async def run_room_list(self, state, relay_override=None):
+        env = {**os.environ, "MUSE_UM_STATE_DIR": str(state), "no_proxy": "127.0.0.1"}
+        env.pop("MUSE_UM_PROXY", None)
+        env.pop("MUSE_UM_RELAY_URL", None)
+        if relay_override:
+            env["MUSE_UM_RELAY_URL"] = relay_override
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "tools.muse_client", "room", "list", env=env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
+        return proc.returncode, stdout.decode(), stderr.decode()
+
+    async def test_offline_room_list_does_not_show_other_rooms(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        save_token("test-token", state)
+        save_session({"room_id": "selected-room"}, state)
+        append_queue({"id": "other-message", "room_id": "other-room", "seq": 1}, state)
+        unreachable_url = "http://127.0.0.1:1"
+        for managed, code in ((False, "APP_OFFLINE"), (True, "DIRECT_UNREACHABLE")):
+            with self.subTest(managed=managed):
+                if managed:
+                    Route(unreachable_url, "direct").save(state)
+                rc, stdout, stderr = await self.run_room_list(state, None if managed else unreachable_url)
+                self.assertEqual(rc, 0, stderr)
+                self.assertIn(f"({code}:", stderr)
+                self.assertEqual(stdout, "")
 
     async def test_direct_permission_denied_falls_back_to_working_proxy(self):
         proxy = await self.proxy()

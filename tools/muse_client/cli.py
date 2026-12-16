@@ -321,9 +321,7 @@ def _local_room_list(limit: int, since_seq: int | None = None) -> list[dict]:
     session = load_session() or {}
     room_id = session.get("room_id") or session.get("last_room_id")
     if room_id:
-        in_room = [m for m in messages if m.get("room_id") == room_id]
-        if in_room:
-            messages = in_room
+        messages = [m for m in messages if m.get("room_id") == room_id]
     if since_seq is not None:
         messages = [
             m for m in messages
