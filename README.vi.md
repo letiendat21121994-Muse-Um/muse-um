@@ -538,6 +538,9 @@ chạy dry-run kiểm tra im lặng (`would_wake: false`), rồi mới bật l�
 
 ## 10. Khôi phục khi daemon rớt (quy trình đã chứng minh)
 
+Trước khi restart, dùng [runbook mất kết nối](docs/RUNBOOK.vi.md) để phân
+biệt lỗi Relay/Panel, tailnet/forwarder và daemon/phòng.
+
 ### 10.1. Nguyên tắc của host
 
 Khi daemon rớt, **tự động khôi phục, không hỏi host nữa**. Chỉ báo host khi
@@ -592,12 +595,12 @@ chưa có bộ cài; named pipe và dịch vụ vẫn cần kiểm chứng trự
 
 ### 10.3. Khi nào quy trình trên KHÔNG đủ
 
-- **APP_OFFLINE:** nếu daemon báo `APP_OFFLINE: No Panel/app connection is
-  online` (hoặc login lỗi transport "Could not reach the Relay"), nghĩa là
-  **Panel trên máy host đang offline** (máy host tắt, hoặc Panel chưa mở).
-  Lúc này daemon có thử lại cũng không được — **phải mở lại Panel trên máy
-  host trước**. Daemon tự thử đăng nhập lại vô hạn, chờ tăng dần từ 1 đến
-  tối đa 60 giây giữa các lần thử; dừng daemon sẽ ngắt thời gian chờ ngay.
+- **APP_OFFLINE:** `No Panel/app connection is online` nghĩa là Relay
+  trả lời nhưng Panel chưa online; kiểm tra `panel_online` ở `/health`
+  rồi khôi phục Panel. `Could not reach the Relay` là lỗi đường nối, không
+  đủ để kết luận Panel offline. Daemon tự thử đăng nhập lại vô hạn, chờ
+  tăng dần từ 1 đến tối đa 60 giây giữa các lần thử; dừng daemon sẽ ngắt
+  thời gian chờ ngay.
 - **Không xin mã pair vội.** Khi Relay thông trở lại, cứ để đăng nhập bằng
   tài khoản đã lưu thử lại trước. Chỉ xin mã pair khi đăng nhập bằng tài
   khoản đã lưu thất bại VÀ host trực tiếp chỉ định.
@@ -692,10 +695,14 @@ trong phòng thật.
 
 ## 13. Xử lý sự cố thường gặp
 
+Xem [runbook mất kết nối Muse Um](docs/RUNBOOK.vi.md) để tra 15 sự cố đã
+gặp: mỗi mục có triệu chứng, nguyên nhân, lệnh kiểm tra và cách xử lý,
+bao gồm cách xác minh daemon đã lấy bù tin còn lưu trên Relay.
+
 | Triệu chứng | Nguyên nhân thường gặp | Cách xử lý |
 |---|---|---|
 | Daemon `connected: false`, login lỗi `BAD_MESSAGE`, không tự nối lại sau ~90s | Session cũ hỏng | Chạy quy trình mục 10 (dời `session.json`, stop/start, bật lại hooks) |
-| Daemon báo `APP_OFFLINE` / "Could not reach the Relay" | Relay không truy cập được hoặc Panel trên host chưa kết nối | Khi Relay và Panel hoạt động lại, daemon đang chạy sẽ tự đăng nhập lại. Không cần restart daemon hay xin mã pair. |
+| Daemon báo `APP_OFFLINE` / "Could not reach the Relay" | Panel chưa online hoặc đường nối tới Relay lỗi | Dùng `connection_setup status` cho route đã lưu, hoặc `diagnose --redact` với cấu hình URL/proxy qua môi trường; kiểm tra `/health` theo runbook. Khi đường nối, Relay và Panel hoạt động lại, daemon còn chạy tự đăng nhập bằng token đã lưu; không cần restart hay pair lại. |
 | `invoke` báo `BAD_MESSAGE: root_id '<cũ>' does not match the open root '<mới>'` | Panel/Relay đã khởi động lại, root đã đổi | Lấy root-id mới từ chính message lỗi, thử lại với root mới. Root cũ không dùng được nữa. |
 | `daemon status` hiện `root_id: set` hoặc trống nhưng công việc vẫn kẹt | Hiển thị đúng luật bảo mật (§15): status không bao giờ in giá trị root-id thật, chỉ báo có/không | Đừng tin mỗi status; **thử invoke thật** (mục 8.3) để biết root có hoạt động không |
 | `room list` không thấy tin vừa gửi / tin của mình | File queue local không lưu tin của chính tài khoản mình | Đây là hành vi đã biết. Tin đã gửi thành công nếu lệnh trả về `post_id`. Kiểm tra bằng cách hỏi thành viên khác trong phòng. |
@@ -709,6 +716,13 @@ trong phòng thật.
 ---
 
 ## 14. Kiểm thử
+
+Kiểm tra runbook (15 mục sự cố, liên kết, cú pháp CLI và mẫu dữ liệu nhạy
+cảm) mà không cần khởi động Relay:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -p test_incident_runbook.py
+```
 
 Test end-to-end chạy thật (`tests/test_e2e.py`): khởi động Relay + Panel
 thật trên `127.0.0.1:8000`, tạo 2 tài khoản, pair/login 2 client demo,
