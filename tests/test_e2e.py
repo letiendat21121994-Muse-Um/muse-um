@@ -1303,9 +1303,9 @@ checks["framing"] = asyncio.run(framing())
 async def rollback_buffer():
     rollback_state = state / "rollback-buffer"
     rollback_state.mkdir()
+    (rollback_state / "room-cursors.json").write_text(json.dumps({"receiver": {"room": 16}}))
     daemon = Daemon("http://127.0.0.1:1", rollback_state)
     daemon.account_id = "receiver"
-    daemon._room_cursors = {"receiver": {"room": 16}}
 
     def message(seq, msg_id):
         return {"seq": seq, "id": msg_id, "author_account_id": "sender"}
@@ -1939,6 +1939,63 @@ asyncio.run(runner.run())
              and wait_queue_contains(state_b, after_kill_id, timeout=10)
              and wake_after_recover_r.returncode == 0
              and wake_after_recover_r.stdout.split() == ["WAKE", after_kill_id])
+
+        race_stop = run_client(state_b, "daemon", "stop")
+        status_race, race_msg = http_json(
+            "POST", messages_path,
+            {"text": "assigned during daemon recovery", "idempotency_key": "direct-daemon-race"},
+            authenticated=False, headers=room_headers,
+        )
+        race_id = race_msg.get("id")
+        replay_fetched = tmp / "direct-replay-fetched"
+        replay_release = tmp / "direct-replay-release"
+        paused_direct = start_proc([PY, "-c", r'''
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from tools.muse_client.client import RelayClient, require_relay_url
+from tools.muse_client.daemon import sync_room_direct
+from tools.muse_client.state import get_state_dir
+from tools.muse_client.token_crypto import load_token
+
+fetched, release = map(Path, sys.argv[1:])
+state = get_state_dir()
+room = json.loads((state / "session.json").read_text())["room_id"]
+
+class PausedClient(RelayClient):
+    async def room_list(self, *args, **kwargs):
+        page = await super().room_list(*args, **kwargs)
+        fetched.touch()
+        while not release.exists():
+            await asyncio.sleep(0.02)
+        return page
+
+async def main():
+    async with PausedClient(require_relay_url()) as client:
+        account = await client.login(load_token(), via_account_login=True)
+        await client.room_join(room)
+        await sync_room_direct(client, account["account_id"], room, state)
+
+asyncio.run(asyncio.wait_for(main(), 25))
+''', str(replay_fetched), str(replay_release)], client_env(state_b), log_dir / "paused-direct.log")
+        paused = wait_for(replay_fetched.exists, 5, interval=0.05)
+        try:
+            race_start = run_client(state_b, "daemon", "start", timeout=10) if paused else None
+            joined_while_paused = bool(
+                race_start and race_start.returncode == 0
+                and wait_for(lambda: daemon_room_joined(state_b), 5, interval=0.1)
+            )
+        finally:
+            replay_release.touch()
+        direct_rc = paused_direct.wait(timeout=10)
+        recovered = wait_daemon_connected(state_b, timeout=10)
+        copies = queue_ids().count(race_id)
+        step("daemon recovery and paused direct replay queue the assignment exactly once",
+             race_stop.returncode == 0 and status_race == 200 and paused and joined_while_paused
+             and direct_rc == 0 and recovered and copies == 1,
+             f"paused={paused}, startup joined={joined_while_paused}, direct rc={direct_rc}, copies={copies}")
 
         check_hook_cadence(tmp)
         return summary()
