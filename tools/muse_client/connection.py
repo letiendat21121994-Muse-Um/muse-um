@@ -88,9 +88,15 @@ async def connect_route(ws_url: str, route: Route, **kwargs):
     try:
         return await websockets.connect(ws_url, **kwargs, **options, open_timeout=TIMEOUT)
     except InvalidProxyStatus as exc:
+        status = exc.response.status_code
+        if status in {502, 503, 504}:
+            raise RouteError(
+                "TUNNEL_NO_RELAY_RESPONSE",
+                f"CONNECT returned HTTP {status}; check upstream Relay availability.",
+            ) from exc
         raise RouteError(
             "PROXY_CONNECT_REJECTED",
-            f"CONNECT returned HTTP {exc.response.status_code}; check proxy port and Relay approval.",
+            f"CONNECT returned HTTP {status}; check proxy port and Relay approval.",
         ) from exc
     except InvalidProxyMessage as exc:
         raise RouteError(

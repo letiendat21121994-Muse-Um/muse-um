@@ -42,17 +42,19 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(server.close)
         return server.sockets[0].getsockname()[1]
 
-    async def proxy(self, behavior="tunnel"):
+    async def proxy(self, behavior="tunnel", *, response_status=None):
         async def handle(reader, writer):
             remote = None
             tasks = []
             try:
                 headers = await reader.readuntil(b"\r\n\r\n")
                 self.targets.append(headers.split(b"\r\n", 1)[0].split()[1])
-                status = b"403 Forbidden" if behavior == "reject" else b"200 Connection Established"
+                status = response_status or (
+                    b"403 Forbidden" if behavior == "reject" else b"200 Connection Established"
+                )
                 writer.write(b"HTTP/1.1 " + status + b"\r\n\r\n")
                 await writer.drain()
-                if behavior != "tunnel":
+                if behavior != "tunnel" or response_status is not None:
                     return
                 upstream, remote = await asyncio.open_connection("127.0.0.1", self.relay_port)
                 tasks = [asyncio.create_task(_copy(reader, remote)),
@@ -110,6 +112,29 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(rc, 0, stderr)
                 self.assertIn(f"({code}:", stderr)
                 self.assertEqual(stdout, "")
+
+    async def test_room_list_falls_back_on_proxy_gateway_errors_but_not_rejections(self):
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        save_token("test-token", state)
+        save_session({"room_id": "selected-room"}, state)
+        message = {"id": "cached-message", "room_id": "selected-room", "seq": 1}
+        append_queue(message, state)
+        for status, fallback in ((b"502 Bad Gateway", True), (b"503 Service Unavailable", True),
+                                 (b"504 Gateway Timeout", True), (b"403 Forbidden", False),
+                                 (b"407 Proxy Authentication Required", False)):
+            with self.subTest(status=status):
+                proxy = await self.proxy(response_status=status)
+                Route(self.relay_url, "proxy", proxy).save(state)
+                rc, stdout, stderr = await self.run_room_list(state)
+                self.assertIn(f"CONNECT returned HTTP {status[:3].decode()}", stderr)
+                if fallback:
+                    self.assertEqual(rc, 0, stderr)
+                    self.assertIn("warning:", stderr)
+                    self.assertEqual(json.loads(stdout), message)
+                else:
+                    self.assertNotEqual(rc, 0)
+                    self.assertIn("PROXY_CONNECT_REJECTED", stderr)
+                    self.assertEqual(stdout, "")
 
     async def test_direct_permission_denied_falls_back_to_working_proxy(self):
         proxy = await self.proxy()
