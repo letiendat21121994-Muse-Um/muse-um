@@ -416,7 +416,16 @@ def cmd_room(args: argparse.Namespace) -> int:
                 except MissingRelayUrlError as exc:
                     fallback_reason = str(exc)
                 except RelayError as exc:
-                    if exc.code in {"APP_OFFLINE", "AUTH_REQUIRED"}:
+                    if exc.code in {
+                        "APP_OFFLINE",
+                        "AUTH_REQUIRED",
+                        "DIRECT_DENIED",
+                        "DIRECT_UNREACHABLE",
+                        "FORWARDER_UNREACHABLE",
+                        "PROXY_UNREACHABLE",
+                        "RELAY_NO_RESPONSE",
+                        "TUNNEL_NO_RELAY_RESPONSE",
+                    }:
                         fallback_reason = f"{exc.code}: {exc.message}"
                     else:
                         return _fail(f"{exc.code}: {exc.message}")

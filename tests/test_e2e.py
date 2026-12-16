@@ -1857,6 +1857,23 @@ asyncio.run(runner.run())
              offline_list_r.returncode == 0 and len(offline_items) > 0
              and "warning:" in offline_list_r.stderr)
 
+        managed_offline_env = client_env(state_b)
+        managed_offline_env.pop("MUSE_UM_RELAY_URL")
+        managed_offline_env.pop("MUSE_UM_PROXY", None)
+        offline_route = state_b / "connection.json"
+        offline_route.write_text(json.dumps({"mode": "direct", "relay_url": "http://127.0.0.1:1"}))
+        try:
+            managed_list = subprocess.run(
+                [PY, "-m", "tools.muse_client", "room", "list", "--limit", "10"],
+                cwd=REPO_ROOT, env=managed_offline_env, capture_output=True, text=True, timeout=15,
+            )
+        finally:
+            offline_route.unlink()
+        step("room list shows cached messages when the saved direct route is unreachable",
+             managed_list.returncode == 0 and managed_list.stdout == offline_list_r.stdout
+             and "warning:" in managed_list.stderr and "DIRECT_UNREACHABLE" in managed_list.stderr,
+             f"rc={managed_list.returncode} {managed_list.stderr.strip()}")
+
         # Incident 12: stale local queue must not prevent muse-room-watch.sh from waking.
         room_watch_argv = ["bash", str(REPO_ROOT / "hooks" / "muse-room-watch.sh")]
         seed_r = subprocess.run(
