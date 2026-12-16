@@ -386,6 +386,7 @@ def main():
         if mode == "check":
             config.check_target()
             LOG.info("Host configuration and dependencies are valid.")
+            return 0
         elif mode == "watchdog":
             _windows_job()
             LOG.info("Watching Relay and Panel (alert threshold %ds)", config.alert_after)

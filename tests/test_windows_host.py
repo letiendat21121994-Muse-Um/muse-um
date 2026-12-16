@@ -39,6 +39,28 @@ class HostTest(unittest.TestCase):
         (self.repo / "windows-host.json").write_text(json.dumps(self.config), encoding="utf-8")
         return host.HostConfig.read(self.repo)
 
+    def test_main_check_returns_zero_on_success(self):
+        with (patch.object(sys, "argv", ["windows_host", "check"]),
+              patch.object(host, "check_runtime") as check_runtime,
+              patch.object(host.HostConfig, "read") as read_config):
+            result = host.main()
+
+        check_runtime.assert_called_once_with()
+        read_config.assert_called_once_with(host.REPO)
+        read_config.return_value.check_target.assert_called_once_with()
+        self.assertEqual(result, 0)
+
+    def test_main_check_returns_two_on_preflight_error(self):
+        with (patch.object(sys, "argv", ["windows_host", "check"]),
+              patch.object(host, "check_runtime"),
+              patch.object(host.HostConfig, "read") as read_config,
+              self.assertLogs(host.LOG, "ERROR")):
+            read_config.return_value.check_target.side_effect = host.PreflightError("not ready")
+            result = host.main()
+
+        read_config.return_value.check_target.assert_called_once_with()
+        self.assertEqual(result, 2)
+
     def test_missing_venv_and_websockets_have_actionable_errors(self):
         with patch.object(sys, "prefix", sys.base_prefix):
             with self.assertRaisesRegex(host.PreflightError, r"\.venv.*Register"):
