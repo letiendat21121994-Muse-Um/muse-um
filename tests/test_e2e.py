@@ -1902,6 +1902,39 @@ asyncio.run(runner.run())
              and all(mid in queue_ids() for mid in stale_ids)
              and wake_again_r.returncode == 0 and not wake_again_r.stdout.strip())
 
+        saved_watch_env = client_env(state_b)
+        saved_watch_env.pop("MUSE_UM_RELAY_URL")
+        saved_watch_env.pop("MUSE_UM_PROXY", None)
+        watch_route = state_b / "connection.json"
+        watch_route.write_text(json.dumps({"mode": "direct", "relay_url": RELAY_URL}))
+        saved_status, saved_msg = http_json(
+            "POST", messages_path, {"text": "saved route wake", "idempotency_key": "saved-route-wake"},
+            authenticated=False, headers=room_headers,
+        )
+        saved_id = saved_msg.get("id", "")
+        saved_queue_before = queue_ids()
+        try:
+            saved_dry = subprocess.run(
+                [*room_watch_argv, "--dry-run"], env=saved_watch_env,
+                capture_output=True, text=True, timeout=15,
+            )
+            saved_queue_after_dry = queue_ids()
+            saved_wake = subprocess.run(
+                room_watch_argv, env=saved_watch_env, capture_output=True, text=True, timeout=15,
+            )
+        finally:
+            watch_route.unlink()
+        step("muse-room-watch previews and wakes on a saved route without a URL override",
+             saved_status == 200 and saved_id not in saved_queue_before
+             and saved_dry.returncode == 0 and "would_wake: true" in saved_dry.stdout
+             and saved_id in saved_dry.stdout and saved_queue_before == saved_queue_after_dry
+             and saved_wake.returncode == 0 and saved_wake.stdout.split() == ["WAKE", saved_id]
+             and queue_ids().count(saved_id) == 1,
+             f"dry-run={saved_dry.stdout.strip()!r}, wake={saved_wake.stdout.strip()!r}")
+        if saved_id not in queue_ids():
+            # Keep the following watchdog scenario independent of this regression.
+            subprocess.run(room_watch_argv, env=client_env(state_b), capture_output=True, timeout=15)
+
         # Requirement 3: SIGKILL dead daemon -> muse-daemon-watch.sh auto-restarts
         # daemon, restores room_joined, cleans up hooks.disabled, and catches up.
         restart_b_r = run_client(state_b, "daemon", "start")

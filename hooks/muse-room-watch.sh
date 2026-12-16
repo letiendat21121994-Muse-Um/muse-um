@@ -60,8 +60,8 @@ scan_once() {
     fi
 
     # Đồng bộ trạng thái sống trước khi đọc queue để tránh đọc hàng đợi local cũ
-    # (chỉ chạy khi có MUSE_UM_RELAY_URL và account.token; --dry-run không ghi file).
-    if [ "$DRY_RUN" -eq 0 ] && [ -n "${MUSE_UM_RELAY_URL:-}" ] && [ -f "$TOKEN_FILE" ]; then
+    # (CLI tự chọn đường kết nối; --dry-run không ghi file).
+    if [ "$DRY_RUN" -eq 0 ] && [ -f "$TOKEN_FILE" ]; then
         (cd "$REPO_DIR" && "$CLIENT_PY" -m tools.muse_client room sync >/dev/null 2>&1) || true
     fi
 
@@ -86,7 +86,7 @@ scan_once() {
             "$QUEUE_FILE" 2>/dev/null || echo '[]')"
     fi
 
-    if [ "$DRY_RUN" -eq 1 ] && [ -n "${MUSE_UM_RELAY_URL:-}" ] && [ -f "$TOKEN_FILE" ]; then
+    if [ "$DRY_RUN" -eq 1 ] && [ -f "$TOKEN_FILE" ]; then
         LIVE_IDS_JSON="$(cd "$REPO_DIR" && "$CLIENT_PY" -m tools.muse_client room list --read-only --limit 1000 2>/dev/null | jq -s -c --arg self "$SELF" \
             '[.[] | select((.message.author_account_id // .author_account_id // "") != $self)
                   | (.message.id // .id // .message_id // empty)
