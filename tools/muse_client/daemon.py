@@ -14,8 +14,9 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import asynccontextmanager
 import ctypes
+import errno
 import json
 import math
 import os
@@ -111,9 +112,6 @@ class Daemon:
         self.last_error: str | None = None
         self.login_attempts = 0
         self._saved_room = _last_room(self.state_dir, _read_dict(self.state_dir / "session.json"))
-        self._room_cursors = _read_dict(self.state_dir / ROOM_CURSOR_FILE)
-        self._queued_ids = {msg.get("id") for msg in read_queue(self.state_dir)
-                            if isinstance(msg, dict)}
         self._live_messages: dict[str, dict[int, tuple[int, dict]]] = {}
         self._sync_lock = asyncio.Lock()
         self._stop = asyncio.Event()
@@ -162,9 +160,12 @@ class Daemon:
         self._live_messages.setdefault(room_id, {})
 
     async def _sync_room(self, room_id: str) -> dict:
-        async with self._sync_lock:
+        async with self._sync_lock, _room_sync_lock(self.state_dir):
             assert self.client is not None and self.account_id is not None
-            cursors = self._room_cursors.setdefault(self.account_id, {})
+            room_cursors = _read_dict(self.state_dir / ROOM_CURSOR_FILE)
+            cursors = room_cursors.setdefault(self.account_id, {})
+            queued_ids = {msg.get("id") for msg in read_queue(self.state_dir)
+                          if isinstance(msg, dict)}
             live = self._live_messages.setdefault(room_id, {})
             since = cursors.get(room_id, 0)
             target = None
@@ -186,7 +187,7 @@ class Daemon:
                         if attempt != self.login_attempts:
                             del live[seq]
                     save_room_cursors(
-                        {**self._room_cursors, self.account_id: {**cursors, room_id: 0}},
+                        {**room_cursors, self.account_id: {**cursors, room_id: 0}},
                         self.state_dir,
                     )
                     cursors[room_id] = since = 0
@@ -203,13 +204,13 @@ class Daemon:
                 for _, message in sorted(messages.items()):
                     message_id = message["id"]
                     if (message["author_account_id"] != self.account_id
-                            and message_id not in self._queued_ids):
+                            and message_id not in queued_ids):
                         append_queue(message, self.state_dir)
-                        self._queued_ids.add(message_id)
+                        queued_ids.add(message_id)
                         synced += 1
                 if next_seq != since:
                     save_room_cursors(
-                        {**self._room_cursors, self.account_id: {**cursors, room_id: next_seq}},
+                        {**room_cursors, self.account_id: {**cursors, room_id: next_seq}},
                         self.state_dir,
                     )
                 for seq in messages.keys() & live.keys():
@@ -544,25 +545,32 @@ async def fetch_room_list_pages(
     return messages
 
 
-@contextmanager
-def _room_sync_lock(state_dir: Path):
-    """Serialize direct room-sync processes sharing one state_dir."""
+@asynccontextmanager
+async def _room_sync_lock(state_dir: Path):
+    """Serialize queue and cursor writers sharing one state_dir."""
     state_dir.mkdir(parents=True, exist_ok=True)
     lock_path = state_dir / "room-sync.lock"
     with lock_path.open("a+b") as fh:
-        if sys.platform == "win32":
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        while True:
             try:
-                yield
-            finally:
+                if sys.platform == "win32":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
+                    raise
+                await asyncio.sleep(0.05)
+            else:
+                break
+        try:
+            yield
+        finally:
+            if sys.platform == "win32":
                 fh.seek(0)
                 msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
+            else:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
@@ -570,7 +578,7 @@ async def sync_room_direct(
     client: RelayClient, account_id: str, room_id: str, state_dir: Path
 ) -> dict:
     """Catch up room-queue.jsonl and room-cursors.json without a running daemon."""
-    with _room_sync_lock(state_dir):
+    async with _room_sync_lock(state_dir):
         room_cursors = _read_dict(state_dir / ROOM_CURSOR_FILE)
         cursors = room_cursors.setdefault(account_id, {})
         queued_ids = {

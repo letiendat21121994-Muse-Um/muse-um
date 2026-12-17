@@ -1303,9 +1303,9 @@ checks["framing"] = asyncio.run(framing())
 async def rollback_buffer():
     rollback_state = state / "rollback-buffer"
     rollback_state.mkdir()
+    (rollback_state / "room-cursors.json").write_text(json.dumps({"receiver": {"room": 16}}))
     daemon = Daemon("http://127.0.0.1:1", rollback_state)
     daemon.account_id = "receiver"
-    daemon._room_cursors = {"receiver": {"room": 16}}
 
     def message(seq, msg_id):
         return {"seq": seq, "id": msg_id, "author_account_id": "sender"}
@@ -1857,6 +1857,23 @@ asyncio.run(runner.run())
              offline_list_r.returncode == 0 and len(offline_items) > 0
              and "warning:" in offline_list_r.stderr)
 
+        managed_offline_env = client_env(state_b)
+        managed_offline_env.pop("MUSE_UM_RELAY_URL")
+        managed_offline_env.pop("MUSE_UM_PROXY", None)
+        offline_route = state_b / "connection.json"
+        offline_route.write_text(json.dumps({"mode": "direct", "relay_url": "http://127.0.0.1:1"}))
+        try:
+            managed_list = subprocess.run(
+                [PY, "-m", "tools.muse_client", "room", "list", "--limit", "10"],
+                cwd=REPO_ROOT, env=managed_offline_env, capture_output=True, text=True, timeout=15,
+            )
+        finally:
+            offline_route.unlink()
+        step("room list shows cached messages when the saved direct route is unreachable",
+             managed_list.returncode == 0 and managed_list.stdout == offline_list_r.stdout
+             and "warning:" in managed_list.stderr and "DIRECT_UNREACHABLE" in managed_list.stderr,
+             f"rc={managed_list.returncode} {managed_list.stderr.strip()}")
+
         # Incident 12: stale local queue must not prevent muse-room-watch.sh from waking.
         room_watch_argv = ["bash", str(REPO_ROOT / "hooks" / "muse-room-watch.sh")]
         seed_r = subprocess.run(
@@ -1902,6 +1919,39 @@ asyncio.run(runner.run())
              and all(mid in queue_ids() for mid in stale_ids)
              and wake_again_r.returncode == 0 and not wake_again_r.stdout.strip())
 
+        saved_watch_env = client_env(state_b)
+        saved_watch_env.pop("MUSE_UM_RELAY_URL")
+        saved_watch_env.pop("MUSE_UM_PROXY", None)
+        watch_route = state_b / "connection.json"
+        watch_route.write_text(json.dumps({"mode": "direct", "relay_url": RELAY_URL}))
+        saved_status, saved_msg = http_json(
+            "POST", messages_path, {"text": "saved route wake", "idempotency_key": "saved-route-wake"},
+            authenticated=False, headers=room_headers,
+        )
+        saved_id = saved_msg.get("id", "")
+        saved_queue_before = queue_ids()
+        try:
+            saved_dry = subprocess.run(
+                [*room_watch_argv, "--dry-run"], env=saved_watch_env,
+                capture_output=True, text=True, timeout=15,
+            )
+            saved_queue_after_dry = queue_ids()
+            saved_wake = subprocess.run(
+                room_watch_argv, env=saved_watch_env, capture_output=True, text=True, timeout=15,
+            )
+        finally:
+            watch_route.unlink()
+        step("muse-room-watch previews and wakes on a saved route without a URL override",
+             saved_status == 200 and saved_id not in saved_queue_before
+             and saved_dry.returncode == 0 and "would_wake: true" in saved_dry.stdout
+             and saved_id in saved_dry.stdout and saved_queue_before == saved_queue_after_dry
+             and saved_wake.returncode == 0 and saved_wake.stdout.split() == ["WAKE", saved_id]
+             and queue_ids().count(saved_id) == 1,
+             f"dry-run={saved_dry.stdout.strip()!r}, wake={saved_wake.stdout.strip()!r}")
+        if saved_id not in queue_ids():
+            # Keep the following watchdog scenario independent of this regression.
+            subprocess.run(room_watch_argv, env=client_env(state_b), capture_output=True, timeout=15)
+
         # Requirement 3: SIGKILL dead daemon -> muse-daemon-watch.sh auto-restarts
         # daemon, restores room_joined, cleans up hooks.disabled, and catches up.
         restart_b_r = run_client(state_b, "daemon", "start")
@@ -1940,7 +1990,85 @@ asyncio.run(runner.run())
              and wake_after_recover_r.returncode == 0
              and wake_after_recover_r.stdout.split() == ["WAKE", after_kill_id])
 
+        race_stop = run_client(state_b, "daemon", "stop")
+        status_race, race_msg = http_json(
+            "POST", messages_path,
+            {"text": "assigned during daemon recovery", "idempotency_key": "direct-daemon-race"},
+            authenticated=False, headers=room_headers,
+        )
+        race_id = race_msg.get("id")
+        replay_fetched = tmp / "direct-replay-fetched"
+        replay_release = tmp / "direct-replay-release"
+        paused_direct = start_proc([PY, "-c", r'''
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from tools.muse_client.client import RelayClient, require_relay_url
+from tools.muse_client.daemon import sync_room_direct
+from tools.muse_client.state import get_state_dir
+from tools.muse_client.token_crypto import load_token
+
+fetched, release = map(Path, sys.argv[1:])
+state = get_state_dir()
+room = json.loads((state / "session.json").read_text())["room_id"]
+
+class PausedClient(RelayClient):
+    async def room_list(self, *args, **kwargs):
+        page = await super().room_list(*args, **kwargs)
+        fetched.touch()
+        while not release.exists():
+            await asyncio.sleep(0.02)
+        return page
+
+async def main():
+    async with PausedClient(require_relay_url()) as client:
+        account = await client.login(load_token(), via_account_login=True)
+        await client.room_join(room)
+        await sync_room_direct(client, account["account_id"], room, state)
+
+asyncio.run(asyncio.wait_for(main(), 25))
+''', str(replay_fetched), str(replay_release)], client_env(state_b), log_dir / "paused-direct.log")
+        paused = wait_for(replay_fetched.exists, 5, interval=0.05)
+        try:
+            race_start = run_client(state_b, "daemon", "start", timeout=10) if paused else None
+            joined_while_paused = bool(
+                race_start and race_start.returncode == 0
+                and wait_for(lambda: daemon_room_joined(state_b), 5, interval=0.1)
+            )
+        finally:
+            replay_release.touch()
+        direct_rc = paused_direct.wait(timeout=10)
+        recovered = wait_daemon_connected(state_b, timeout=10)
+        copies = queue_ids().count(race_id)
+        step("daemon recovery and paused direct replay queue the assignment exactly once",
+             race_stop.returncode == 0 and status_race == 200 and paused and joined_while_paused
+             and direct_rc == 0 and recovered and copies == 1,
+             f"paused={paused}, startup joined={joined_while_paused}, direct rc={direct_rc}, copies={copies}")
+
         check_hook_cadence(tmp)
+
+        fresh_state = tmp / "fresh-login"
+        fresh_state.mkdir()
+        shutil.copyfile(state_b / "daemon-status.json", fresh_state / "daemon-status.json")
+        fresh_login_env = {"MUSE_UM_ACCOUNT_TOKEN": acc_b["token"]}
+        fresh_login = run_client(fresh_state, "login", extra_env=fresh_login_env)
+        fresh_post = run_client(fresh_state, "room", "post", "--text", "must not reach previous room")
+        step("direct room post after fresh login requires join despite stale daemon status",
+             fresh_login.returncode == 0 and fresh_post.returncode != 0
+             and "no room joined" in fresh_post.stderr,
+             f"login rc={fresh_login.returncode}, post rc={fresh_post.returncode} {fresh_post.stderr.strip()}")
+        second_login = run_client(fresh_state, "login", extra_env=fresh_login_env)
+        recovered_history = run_client(fresh_state, "room", "list", "--limit", "100")
+        recovered_sync = run_client(fresh_state, "room", "sync")
+        fresh_session = json.loads((fresh_state / "session.json").read_text())
+        step("direct list and sync recover the last room without selecting it after login",
+             second_login.returncode == 0 and recovered_history.returncode == 0
+             and f2_id in recovered_history.stdout and recovered_sync.returncode == 0
+             and fresh_session.get("room_id") is None and fresh_session.get("last_room_id") is None,
+             f"list rc={recovered_history.returncode}, sync rc={recovered_sync.returncode}, "
+             f"room selected={bool(fresh_session.get('room_id'))}")
         return summary()
     finally:
         # Daemons first (clean shutdown via the CLI), then Relay/Panel.
