@@ -62,7 +62,8 @@ scan_once() {
     # Đồng bộ trạng thái sống trước khi đọc queue để tránh đọc hàng đợi local cũ
     # (CLI tự chọn đường kết nối; --dry-run không ghi file).
     if [ "$DRY_RUN" -eq 0 ] && [ -f "$TOKEN_FILE" ]; then
-        (cd "$REPO_DIR" && "$CLIENT_PY" -m tools.muse_client room sync >/dev/null 2>&1) || true
+        (cd "$REPO_DIR" && "$CLIENT_PY" -m tools.muse_client room sync >/dev/null 2>&1) ||
+            [ "$SEED" -eq 1 ] || return 0
     fi
 
     # Tài khoản của mình (để loại tin do mình gửi). Không có session -> coi
@@ -93,6 +94,10 @@ scan_once() {
                   | select(. != "")]' 2>/dev/null || echo '[]')"
         IDS_JSON="$(jq -n -c --argjson q "$IDS_JSON" --argjson live "$LIVE_IDS_JSON" \
             '$q + ($live | map(select(. as $id | $q | index($id) | not)))')"
+    fi
+
+    if [ -f "$DISABLED_FILE" ]; then
+        return 0
     fi
 
     # State "đã thấy": mảng JSON, mặc định [] nếu chưa có / hỏng.

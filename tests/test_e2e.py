@@ -98,6 +98,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+if os.name != "nt":
+    import fcntl
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PY = sys.executable
 
@@ -221,6 +224,77 @@ def run_client(state_dir: Path, *args: str, timeout: float = 60.0,
     return subprocess.run([PY, "-m", "tools.muse_client", *args],
                           cwd=str(REPO_ROOT), env=env, timeout=timeout,
                           capture_output=True, text=True)
+
+
+def check_client_update(tmp, state_dir):
+    publish = tmp / "update-origin"
+    checkout = tmp / "update-checkout"
+    publish.mkdir()
+    git_env = dict(os.environ, GIT_AUTHOR_NAME="E2E", GIT_AUTHOR_EMAIL="e2e@example.invalid",
+                   GIT_COMMITTER_NAME="E2E", GIT_COMMITTER_EMAIL="e2e@example.invalid")
+
+    def git(directory, *args):
+        return subprocess.check_output(["git", *args], cwd=directory, text=True,
+                                       env=git_env, stderr=subprocess.PIPE).strip()
+
+    git(publish, "init", "--initial-branch=main")
+    shutil.copytree(REPO_ROOT / "tools", publish / "tools",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    git(publish, "add", "tools")
+    git(publish, "commit", "-m", "Install client")
+    git(tmp, "clone", str(publish), str(checkout))
+    (publish / "hooks").mkdir()
+    shutil.copy2(REPO_ROOT / "hooks" / "update-client.sh", publish / "hooks")
+    git(publish, "add", "hooks/update-client.sh")
+    git(publish, "commit", "-m", "Add client updater")
+    git(checkout, "fetch", "origin")
+    updater = git(checkout, "show", "origin/main:hooks/update-client.sh")
+    (checkout / ".venv").symlink_to(Path(PY).parent.parent, target_is_directory=True)
+    env = client_env(state_dir)
+    env.pop("PYTHONPATH", None)
+
+    def update(*args):
+        return subprocess.run(["bash", "-s", "--", "--skip-fetch", "--skip-pip", *args],
+                              input=updater, cwd=checkout, env=env, capture_output=True,
+                              text=True, timeout=80)
+
+    files = ("account.token", "room-queue.jsonl", "room-cursors.json",
+             "room-watch-state.json", "connection.json")
+    before = {name: (state_dir / name).read_bytes() for name in files
+              if (state_dir / name).exists()}
+    session_path = state_dir / "session.json"
+    session = json.loads(session_path.read_text())
+    session["update_e2e_marker"] = True
+    session_path.write_text(json.dumps(session))
+    backups = set(state_dir.glob("session.json.bak-*"))
+    old_commit = git(checkout, "rev-parse", "HEAD")
+    check = update("--check")
+    step("old checkout bootstrap warns it is behind without moving HEAD",
+         check.returncode == 0 and "behind origin/main by 1 commit(s)" in check.stderr
+         and git(checkout, "rev-parse", "HEAD") == old_commit)
+    (state_dir / "hooks.disabled").touch()
+    try:
+        blocked = update()
+        step("updater refuses to take over an existing hook pause",
+             blocked.returncode != 0 and "cannot pause hooks" in blocked.stderr
+             and (state_dir / "hooks.disabled").exists()
+             and git(checkout, "rev-parse", "HEAD") == old_commit)
+    finally:
+        (state_dir / "hooks.disabled").unlink()
+
+    result = update()
+    current = json.loads(session_path.read_text())
+    step("update fast-forwards and verifies connected, room_joined and seq without pairing",
+         result.returncode == 0
+         and git(checkout, "rev-parse", "HEAD") == git(publish, "rev-parse", "HEAD")
+         and re.search(r"connected: true, room_joined: true, seq: (\d+), cursor: \1", result.stdout)
+         and current.get("update_e2e_marker") is True
+         and all(current[k] == session[k] for k in ("account_id", "room_id", "relay_url"))
+         and set(state_dir.glob("session.json.bak-*")) == backups
+         and all((state_dir / name).read_bytes() == data for name, data in before.items())
+         and not (state_dir / "hooks.disabled").exists(),
+         f"update rc={result.returncode}" +
+         (f" — {tail(result.stdout + result.stderr)}" if result.returncode else ""))
 
 
 def invoke_cli_json(state_dir: Path, tool: str, args: dict,
@@ -1957,11 +2031,18 @@ asyncio.run(runner.run())
         restart_b_r = run_client(state_b, "daemon", "start")
         b_ready = bool(restart_b_r.returncode == 0 and wait_for(lambda: daemon_room_joined(state_b), 20))
         dead_pid = int((state_b / "daemon.pid").read_text().strip()) if b_ready else None
+        killed_at = time.monotonic()
         if dead_pid is not None:
             os.kill(dead_pid, signal.SIGKILL)
             wait_for(lambda: not (
                 json.loads(run_client(state_b, "daemon", "status", "--json").stdout).get("ok")
             ), 10, interval=0.2)
+        stale_disk = json.loads((state_b / "daemon-status.json").read_text())
+        dead_status = json.loads(run_client(state_b, "daemon", "status", "--json").stdout)
+        step("SIGKILL leaves a connected snapshot but live status reports a dead PID",
+             stale_disk.get("connected") is True and stale_disk.get("pid") == dead_pid
+             and dead_status.get("liveness_reason") == "pid_dead"
+             and dead_status.get("alive") is False and dead_status.get("connected") is False)
         status_kill, after_kill_msg = http_json(
             "POST", messages_path,
             {"text": "posted while daemon B dead", "idempotency_key": "after-sigkill"},
@@ -1975,6 +2056,7 @@ asyncio.run(runner.run())
         new_pid_text = (state_b / "daemon.pid").read_text().strip() if (state_b / "daemon.pid").exists() else ""
         new_pid = int(new_pid_text) if new_pid_text.isdigit() else None
         after_watch_status = json.loads(run_client(state_b, "daemon", "status", "--json").stdout)
+        recovered_in = time.monotonic() - killed_at
         wake_after_recover_r = subprocess.run(
             room_watch_argv,
             env=client_env(state_b), capture_output=True, text=True, timeout=15,
@@ -1985,10 +2067,39 @@ asyncio.run(runner.run())
              and new_pid is not None and new_pid != dead_pid
              and after_watch_status.get("connected") is True
              and after_watch_status.get("room_joined") is True
+             and after_watch_status.get("catchup_complete") is True and recovered_in <= 60
              and not (state_b / "hooks.disabled").exists()
              and wait_queue_contains(state_b, after_kill_id, timeout=10)
              and wake_after_recover_r.returncode == 0
              and wake_after_recover_r.stdout.split() == ["WAKE", after_kill_id])
+
+        run_client(state_b, "daemon", "stop").check_returncode()
+        clean = json.loads((state_b / "daemon-status.json").read_text())
+        step("clean stop persists an explicit dead state without a PID",
+             clean.get("daemon") == "stopped" and clean.get("alive") is False
+             and clean.get("pid") is None)
+        (state_b / "daemon-status.json").write_text(json.dumps({
+            **clean, "connected": True, "room_joined": True, "pid": os.getpid(),
+            "heartbeat_at": time.time() - 3600,
+        }))
+        expired = json.loads(run_client(state_b, "daemon", "status", "--json").stdout)
+        with (state_b / "room-sync.lock").open("ab") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            expired_watch = start_proc(
+                ["bash", str(REPO_ROOT / "hooks" / "muse-daemon-watch.sh")],
+                client_env(state_b), log_dir / "expired-watch.log")
+            paused = wait_for(lambda: (state_b / "hooks.disabled").exists()
+                              and daemon_room_joined(state_b), 10, interval=0.1)
+            during = json.loads(run_client(state_b, "daemon", "status", "--json").stdout)
+            early_wake = subprocess.run(room_watch_argv, env=client_env(state_b),
+                                        capture_output=True, text=True, timeout=5)
+        step("expired heartbeat triggers recovery and room-watch stays quiet until catch-up",
+             expired.get("liveness_reason") == "heartbeat_stale"
+             and expired.get("alive") is False and expired.get("connected") is False
+             and paused and during.get("catchup_complete") is False
+             and early_wake.returncode == 0 and not early_wake.stdout
+             and expired_watch.wait(timeout=25) == 0
+             and not (state_b / "hooks.disabled").exists())
 
         race_stop = run_client(state_b, "daemon", "stop")
         status_race, race_msg = http_json(
@@ -2069,6 +2180,30 @@ asyncio.run(asyncio.wait_for(main(), 25))
              and fresh_session.get("room_id") is None and fresh_session.get("last_room_id") is None,
              f"list rc={recovered_history.returncode}, sync rc={recovered_sync.returncode}, "
              f"room selected={bool(fresh_session.get('room_id'))}")
+
+        run_client(state_b, "room", "sync", "--json").check_returncode()
+        check_client_update(tmp, state_b)
+
+        outage_pid = int((state_b / "daemon.pid").read_text())
+        relay.terminate()
+        relay.wait(timeout=5)
+        retrying = wait_for(daemon_retrying, 15)
+        os.kill(outage_pid, signal.SIGSTOP)
+        try:
+            relay = start_proc(relay_argv, relay_env, log_dir / "relay.log")
+            online = wait_for(lambda: http_json("GET", "/api/status", timeout=2)[1]
+                              .get("panel_online") is True, 30)
+            outage_posts = [http_json("POST", messages_path,
+                            {"text": f"while reconnecting {i}", "idempotency_key": f"outage-{i}"},
+                            authenticated=False, headers=room_headers) for i in range(2)]
+            outage_ids = [msg["id"] for code, msg in outage_posts if code == 200]
+        finally:
+            os.kill(outage_pid, signal.SIGCONT)
+        caught_up = wait_for(lambda: daemon_room_joined(state_b), 30)
+        step("same daemon catches up offline posts in order exactly once after Relay returns",
+             retrying and online and caught_up and len(outage_ids) == 2
+             and int((state_b / "daemon.pid").read_text()) == outage_pid
+             and [msg_id for msg_id in queue_ids() if msg_id in outage_ids] == outage_ids)
         return summary()
     finally:
         # Daemons first (clean shutdown via the CLI), then Relay/Panel.

@@ -485,7 +485,7 @@ Hai hook bắt buộc (xem `hooks/`):
 | Hook | Tác dụng | Tần suất |
 |---|---|---|
 | `muse-room-watch` (`hooks/muse-room-watch.sh`) | Quét phòng; có tin mới (không phải của mình) thì in `WAKE <id...>` để đánh thức một worker trả lời. Lúc rảnh không tốn token vì script không gọi AI. | 5 giây/lần |
-| `muse-daemon-watch` (`hooks/muse-daemon-watch.sh`) | Nếu daemon không phản hồi ở máy local thì chạy quy trình khôi phục (mục 10). Daemon còn chạy sẽ tự nối lại Relay bằng token đã lưu, không cần pair lại. | 60 giây/lần |
+| `muse-daemon-watch` (`hooks/muse-daemon-watch.sh`) | Khôi phục khi PID chết, heartbeat quá hạn hoặc socket không phản hồi (mục 10). Daemon còn sống sẽ tự nối lại Relay bằng token đã lưu, không cần pair lại. | 60 giây/lần |
 
 - Mỗi script chạy **một lần quét/kiểm tra**; vòng lặp do cron/systemd gọi
   lại, hoặc dùng cờ `--loop` (`muse-room-watch.sh --loop`,
@@ -559,7 +559,7 @@ Chạy lệnh sau để dừng, khôi phục session cũ hỏng và khởi độ
 .venv/bin/python -m tools.muse_client daemon restart --timeout 60
 ```
 
-Lệnh kiểm tra kết nối và trạng thái vào phòng qua socket, không chờ mù
+Lệnh kiểm tra kết nối, trạng thái vào phòng và đã lấy bù tin qua socket, không chờ mù
 30 giây. Kết quả là một đối tượng JSON; mã thoát 0 khi thành công, 1 khi
 thất bại (kèm lỗi và cờ chưa sẵn sàng). Session khỏe được giữ nguyên;
 session cũ hỏng được sao lưu thành `session.json.bak-YYYYMMDD-HHMM`,
@@ -567,9 +567,12 @@ thêm hậu tố nếu trùng tên. Phòng cuối được lưu ngay trong sessi
 không mất khi file status bị ghi lại. Dùng `daemon status --json` để đọc
 trạng thái bằng chương trình.
 
-Script `hooks/recover-daemon.sh` tắt cả 2 hook trước lệnh này và luôn bật
-lại sau đó, kể cả khi thất bại. Không cần mã pair. Sau khi Relay khởi động
+Script `hooks/recover-daemon.sh` tắt cả 2 hook qua lúc restart và đồng bộ
+phòng, rồi bật lại kể cả khi thất bại. Không cần mã pair. Sau khi Relay khởi động
 lại và Panel online, daemon dùng token đã lưu để tự vào lại phòng cũ.
+
+Để cập nhật riêng từng checkout client mà không pair lại, xem
+[runbook cập nhật client](docs/RUNBOOK.vi.md#cap-nhat-client).
 
 ### Dịch vụ Windows (thiết lập thủ công)
 

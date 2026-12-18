@@ -244,6 +244,10 @@ concatenate, verify SHA-256 client-side.
   `connected`, `room_joined`, `session`, `room_members`,
   `pending_room_messages`, `root_id` (may be "" even when a root works —
   the real check is a live invoke, §8.3 of the guide).
+  JSON status includes PID, heartbeat timestamp and age, liveness, and
+  room catch-up readiness. A dead PID, expired heartbeat, or unavailable
+  socket overrides saved connection/readiness flags. The daemon writes
+  its heartbeat every 10s; it expires after 35s by default.
 - `room post --text <t>` — via daemon; prints `post_id`.
 - `room reply --id <msg> --text <t>` — via daemon; IDs outside the
   retained history fail with `BAD_MESSAGE`.
@@ -275,10 +279,11 @@ concatenate, verify SHA-256 client-side.
 ## 12. Hooks
 
 - `hooks/muse-room-watch.sh` — poll every 5s (a loop or a cron/scheduler
-  entry calling it). When `MUSE_UM_RELAY_URL` and `account.token` exist,
+  entry calling it). When `account.token` exists,
   runs `room sync` (or live `room list` under `--dry-run`) before
   scanning `room-queue.jsonl` so a stale local queue cannot suppress
-  wake-ups. Computes new message IDs not authored by self, updates the
+  wake-ups. If live sync fails, skip waking on that scan. Computes new
+  message IDs not authored by self, updates the
   seen-state JSON file with the FIXED formula (keep time order, NO
   `unique`):
   `($seen + ($ids | map(select(. as $id | $seen | index($id) | not)))) | .[-200:]`
@@ -287,9 +292,9 @@ concatenate, verify SHA-256 client-side.
   causing repeat wake-ups — guide §9.2). If new foreign messages exist,
   print `WAKE <message-id...>` (and exit 0); else stay silent.
   State file: `~/.cache/muse-um/room-watch-state.json`.
-- `hooks/muse-daemon-watch.sh` — every 60s: run `daemon status`; run
-  recovery (§13) only if the daemon is not responding. A responsive
-  daemon retries the Relay itself.
+- `hooks/muse-daemon-watch.sh` — every 60s: run `daemon status --json`;
+  run recovery (§13) for a dead PID, expired heartbeat or unavailable
+  socket. A live daemon retries the Relay itself.
 - `hooks/recover-daemon.sh` — the recovery procedure (§13).
 - Use `--loop` to apply the built-in cadence, with optional overrides
   `MUSE_UM_ROOM_WATCH_INTERVAL_S` and `MUSE_UM_DAEMON_WATCH_INTERVAL_S`.
@@ -298,18 +303,17 @@ concatenate, verify SHA-256 client-side.
   start-to-start interval to `muse-room-watch.log` or
   `muse-daemon-watch.log` under the client state directory.
 
-## 13. Recovery procedure (guide §10 — implement exactly)
+## 13. Recovery procedure (guide §10)
 
 1. Disable both hooks (touch `~/.cache/muse-um/hooks.disabled`).
-2. `mv session.json session.json.bak-YYYYMMDD-HHMM` — a failing `mv`
-   (file already gone) is NOT an error; continue.
-3. `daemon stop` then `daemon start` in ONE shell invocation.
-4. Wait 25–35 s, then `daemon status` must show `connected: true` and
-   `room_joined: true`.
-5. Re-enable both hooks (remove the flag file).
-6. No pair code is needed (saved-account login).
+2. Run `daemon restart`; an unhealthy session file is backed up before
+   relaunch, and restart waits for `connected`, `room_joined` and
+   `catchup_complete` over the live socket.
+3. Run `room sync` through the restarted daemon before re-enabling wake.
+4. Re-enable both hooks (remove the flag file), including on failure.
+5. No pair code is needed (saved-account login).
 
-Why step 4 can still show `room_joined: true` after the session file
+Why restart can still show `room_joined: true` after the session file
 was moved away: the daemon remembers its last room in
 `daemon-status.json` and re-joins that room on startup when `session.json` has no
 room. After a Relay restart, the daemon automatically logs in with its
