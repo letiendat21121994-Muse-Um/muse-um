@@ -51,7 +51,16 @@ from .state import (
 from .token_crypto import load_token
 
 STATUS_WRITE_INTERVAL_S = 10.0
+HEARTBEAT_TTL_S = 35.0
 ROOM_SYNC_PAGE_SIZE = 10
+
+
+def _seconds(env_name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(env_name, default))
+        return value if math.isfinite(value) and value > 0 else default
+    except ValueError:
+        return default
 
 
 def _read_dict(path: Path) -> dict:
@@ -109,6 +118,8 @@ class Daemon:
         self.members: list[dict] = []
         self.connected = False
         self.room_joined = False
+        self._catchup_complete = False
+        self._heartbeat_at = time.time()
         self.last_error: str | None = None
         self.login_attempts = 0
         self._saved_room = _last_room(self.state_dir, _read_dict(self.state_dir / "session.json"))
@@ -122,6 +133,11 @@ class Daemon:
     def status_dict(self) -> dict:
         return {
             "daemon": "running",
+            "pid": os.getpid(),
+            "heartbeat_at": self._heartbeat_at,
+            "updated_at": self._heartbeat_at,
+            "alive": True,
+            "catchup_complete": self._catchup_complete,
             "connected": self.connected,
             "room_joined": self.room_joined,
             "last_error": self.last_error,
@@ -134,12 +150,17 @@ class Daemon:
             "root_id_present": load_root_id(self.state_dir) is not None,
         }
 
-    def write_status(self) -> None:
+    def write_status(self, *, stopped: bool = False) -> None:
+        self._heartbeat_at = time.time()
         path = state_path(DAEMON_STATUS_FILE, self.state_dir)
         tmp = path.with_suffix(".json.tmp")
+        status = self.status_dict()
+        if stopped:
+            status.update(daemon="stopped", connected=False, room_joined=False,
+                          alive=False, catchup_complete=False, pid=None)
         try:
             tmp.write_text(
-                json.dumps({**self.status_dict(), "updated_at": time.time()}, indent=2),
+                json.dumps(status, indent=2),
                 encoding="utf-8",
             )
             os.replace(tmp, path)
@@ -220,6 +241,8 @@ class Daemon:
                 cursors[room_id] = since = next_seq
             if not live:
                 self._live_messages.pop(room_id, None)
+            if self.room_joined and room_id == self.room_id:
+                self._catchup_complete = True
             return {
                 "cursor": since,
                 "last_seq": target if target is not None else since,
@@ -230,6 +253,7 @@ class Daemon:
         assert self.client is not None
         joined = await self.client.room_join(room_id)
         self.room_id = room_id
+        self._catchup_complete = False
         self.room_joined = True
         self.members = joined.get("members", []) or []
 
@@ -329,9 +353,15 @@ class Daemon:
             finally:
                 self.connected = False
                 self.room_joined = False
+                self._catchup_complete = False
                 if self.client is not None:
-                    await self.client.close()
-                    self.client = None
+                    try:
+                        await self.client.close()
+                    except Exception as exc:
+                        print(f"[daemon] connection cleanup failed: {type(exc).__name__}",
+                              flush=True)
+                    finally:
+                        self.client = None
                 self.write_status()
             if self._stop.is_set():
                 break
@@ -504,6 +534,7 @@ class Daemon:
         finally:
             if self._status_task is not None:
                 self._status_task.cancel()
+            self.write_status(stopped=True)
             if self._sock_server is not None:
                 await ipc.close_server(self._sock_server, self.state_dir)
             try:
@@ -512,8 +543,9 @@ class Daemon:
                 pass
 
     async def _status_writer(self) -> None:
+        interval = _seconds("MUSE_UM_STATUS_INTERVAL_S", STATUS_WRITE_INTERVAL_S)
         while not self._stop.is_set():
-            await asyncio.sleep(STATUS_WRITE_INTERVAL_S)
+            await asyncio.sleep(interval)
             self.write_status()
 
 
@@ -654,7 +686,7 @@ def daemon_pid(state_dir: Path | None = None) -> int | None:
 
 
 def pid_alive(pid: int | None) -> bool:
-    if pid is None:
+    if type(pid) is not int or not 0 < pid <= 2**31 - 1:
         return False
     if sys.platform == "win32":
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -676,7 +708,49 @@ def pid_alive(pid: int | None) -> bool:
         os.kill(pid, 0)
     except OSError:
         return False
+    if sys.platform.startswith("linux"):
+        try:
+            if Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1][:1] == b"Z":
+                return False
+        except FileNotFoundError:
+            return False
+        except (OSError, IndexError):
+            pass
     return True
+
+
+def evaluate_liveness(status: dict, now: float | None = None,
+                      ttl_s: float | None = None) -> dict:
+    now = time.time() if now is None else now
+    ttl_s = _seconds("MUSE_UM_HEARTBEAT_TTL_S", HEARTBEAT_TTL_S) if ttl_s is None else ttl_s
+    heartbeat = status.get("heartbeat_at", status.get("updated_at"))
+    age = (now - heartbeat if type(heartbeat) in (int, float)
+           and -1e20 < heartbeat < 1e20 else None)
+    reason = None
+    if not pid_alive(status.get("pid")):
+        reason = "pid_dead"
+    elif age is None or not 0 <= age <= ttl_s:
+        reason = "heartbeat_stale"
+    return {"alive": reason is None, "stale": reason is not None,
+            "liveness_reason": reason, "heartbeat_age_s": age}
+
+
+def client_version_status(repo_root: Path | None = None) -> dict:
+    def git(*args: str) -> str | None:
+        try:
+            return subprocess.check_output(
+                ["git", *args], cwd=repo_root or _repo_root(), text=True,
+                stderr=subprocess.DEVNULL, timeout=1,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    client = git("rev-parse", "--verify", "HEAD")
+    main = git("rev-parse", "--verify", "refs/remotes/origin/main")
+    count = git("rev-list", "--count", f"{client}..{main}") if client and main else None
+    behind = int(count) if count and count.isdecimal() else None
+    return {"client_commit": client, "origin_main_commit": main,
+            "commits_behind": behind, "client_behind_main": bool(behind)}
 
 
 async def _socket_request(req: dict, state_dir: Path, timeout: float = 15.0) -> dict:
@@ -704,40 +778,27 @@ def daemon_call(req: dict, state_dir: Path | None = None, timeout: float = 15.0)
 def daemon_status(state_dir: Path | None = None) -> dict:
     """Status via the live socket, falling back to daemon-status.json."""
     state_dir = state_dir or get_state_dir()
-    live = daemon_call({"command": "status"}, state_dir)
+    live = daemon_call({"command": "status"}, state_dir, timeout=1.0)
     if live is not None and live.get("ok"):
-        live["daemon"] = "running"
-        return live
-    status: dict = {"daemon": "stopped", "connected": False, "room_joined": False}
-    path = state_path(DAEMON_STATUS_FILE, state_dir)
-    if path.exists():
-        try:
-            saved = json.loads(path.read_text(encoding="utf-8"))
-            status.update(
-                {
-                    "session": saved.get("session", False),
-                    "account_id_present": saved.get("account_id_present", False),
-                    "room_id": saved.get("room_id"),
-                    "room_members": saved.get("room_members", []),
-                    "pending_room_messages": saved.get("pending_room_messages", 0),
-                    "root_id_present": saved.get("root_id_present", False),
-                }
-            )
-        except (OSError, ValueError):
-            pass
+        status = {**live, **evaluate_liveness(live)}
     else:
-        status.update(
-            {
-                "session": False,
-                "account_id_present": False,
-                "room_id": None,
-                "room_members": [],
-                "pending_room_messages": len(read_queue(state_dir)),
-                "root_id_present": load_root_id(state_dir) is not None,
-            }
-        )
-    if pid_alive(daemon_pid(state_dir)):
-        status["daemon"] = "running"
+        saved = _read_dict(state_path(DAEMON_STATUS_FILE, state_dir))
+        status = {
+            "session": saved.get("session", False),
+            "account_id_present": saved.get("account_id_present", False),
+            "room_id": saved.get("room_id"),
+            "room_members": saved.get("room_members", []),
+            "pending_room_messages": len(read_queue(state_dir)),
+            "root_id_present": load_root_id(state_dir) is not None,
+            "pid": saved.get("pid", daemon_pid(state_dir)),
+            "heartbeat_at": saved.get("heartbeat_at", saved.get("updated_at")),
+        }
+        status.update(evaluate_liveness(status))
+        status.update(ok=False, alive=False, stale=True,
+                      liveness_reason=status["liveness_reason"] or "socket_unreachable")
+    if not status["alive"]:
+        status.update(daemon="stopped", connected=False, room_joined=False, catchup_complete=False)
+    status.update(client_version_status())
     return status
 
 
@@ -776,7 +837,8 @@ def daemon_start(state_dir: Path | None = None) -> dict:
     return {"ok": True, "pid": proc.pid, "already_running": False}
 
 
-def daemon_restart(state_dir: Path | None = None, timeout: float = 60.0) -> dict:
+def daemon_restart(state_dir: Path | None = None, timeout: float = 60.0,
+                   *, preserve_session: bool = False) -> dict:
     state_dir = state_dir or get_state_dir()
     started = time.monotonic()
     deadline = started + max(0.0, timeout)
@@ -786,6 +848,7 @@ def daemon_restart(state_dir: Path | None = None, timeout: float = 60.0) -> dict
     def result(error: str | None = None) -> dict:
         value = {"ok": error is None, "connected": bool(status.get("connected")),
                  "room_joined": bool(status.get("room_joined")),
+                 "catchup_complete": bool(status.get("catchup_complete")),
                  "session_backup": backup,
                  "elapsed_s": round(time.monotonic() - started, 3)}
         if error:
@@ -833,7 +896,7 @@ def daemon_restart(state_dir: Path | None = None, timeout: float = 60.0) -> dict
                     pass
             if not wait_stopped(deadline):
                 return result("Old daemon did not stop before restart deadline; refusing to start")
-        if not healthy and path.exists():
+        if not preserve_session and not healthy and path.exists():
             name = "session.json.bak-" + time.strftime("%Y%m%d-%H%M")
             target = state_dir / name
             suffix = 2
@@ -847,15 +910,16 @@ def daemon_restart(state_dir: Path | None = None, timeout: float = 60.0) -> dict
         launched = daemon_start(state_dir)
         if not launched.get("ok"):
             return result(launched.get("error", "daemon start failed"))
+        flags = ("connected", "room_joined", "catchup_complete")
         while time.monotonic() < deadline:
             status = daemon_call({"command": "status"}, state_dir,
                                  timeout=min(1.0, deadline - time.monotonic())) or {}
-            if status.get("connected") and status.get("room_joined"):
+            if all(status.get(flag) for flag in flags) and evaluate_liveness(status)["alive"]:
                 return result()
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 time.sleep(min(0.5, remaining))
-        missing = [flag for flag in ("connected", "room_joined") if not status.get(flag)]
+        missing = [flag for flag in flags if not status.get(flag)] or ["alive"]
         error = "Timed out waiting for " + ", ".join(missing) + " to become true"
         if status.get("last_error"):
             error += "; last login error: " + status["last_error"]
@@ -869,11 +933,13 @@ def daemon_stop(state_dir: Path | None = None) -> dict:
     resp = daemon_call({"command": "stop"}, state_dir, timeout=5.0)
     if resp is not None and resp.get("ok"):
         pid = daemon_pid(state_dir)
+        if pid is None:
+            return {"ok": True, "via": "socket"}
         for _ in range(50):
             if not pid_alive(pid):
                 return {"ok": True, "via": "socket"}
             time.sleep(0.1)
-        return {"ok": True, "via": "socket"}
+        return {"ok": False, "error": "daemon did not stop"}
     pid = daemon_pid(state_dir)
     if pid is not None and pid_alive(pid):
         try:

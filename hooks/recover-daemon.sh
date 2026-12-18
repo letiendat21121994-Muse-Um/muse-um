@@ -15,13 +15,22 @@ else
 fi
 
 # Tắt cả 2 hook; luôn bật lại kể cả khi khôi phục thất bại.
-mkdir -p "$STATE_DIR"
-touch "$DISABLED_FILE"
+mkdir -p "$STATE_DIR" || exit 1
+if ! (set -C; : > "$DISABLED_FILE") 2>/dev/null; then
+    [ -f "$DISABLED_FILE" ] && exit 0
+    echo "recover-daemon: could not pause hooks" >&2
+    exit 1
+fi
 trap 'rm -f "$DISABLED_FILE"' EXIT
 trap 'exit 1' HUP INT TERM
 
 (cd "$REPO_DIR" && "$CLIENT_PY" -m tools.muse_client daemon restart)
 RC=$?
+if [ "$RC" -eq 0 ]; then
+    SYNC_OUT="$(cd "$REPO_DIR" && "$CLIENT_PY" -m tools.muse_client room sync --json)" &&
+        "$CLIENT_PY" -c 'import json, sys; s = json.load(sys.stdin); sys.exit(not (s.get("ok") and s.get("source") == "daemon"))' <<< "$SYNC_OUT"
+    RC=$?
+fi
 if [ "$RC" -ne 0 ]; then
     echo "Hint: APP_OFFLINE means the Panel on the host is offline; restart the Panel, then retry. No pair code needed." >&2
 fi

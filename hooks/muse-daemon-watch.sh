@@ -5,7 +5,8 @@
 #   hooks/muse-daemon-watch.sh [--loop]
 #
 #   - Chạy `daemon status --json`.
-#   - Để daemon đang chạy tự nối lại; chỉ khôi phục nếu daemon không phản hồi.
+#   - Để daemon còn sống tự nối lại; khôi phục nếu PID chết, heartbeat quá
+#     hạn hoặc daemon không phản hồi.
 #     (quy trình khôi phục, PROTOCOL.md §13 / hướng dẫn gốc mục 10).
 #   - Nếu file hooks.disabled tồn tại (đang khôi phục) -> im lặng, exit 0.
 #
@@ -42,9 +43,11 @@ check_once() {
         HEALTH="$(printf '%s\n' "$STATUS_OUT" | "$CLIENT_PY" -c '
 import json, sys
 s = json.load(sys.stdin)
-if s.get("connected") and s.get("room_joined"):
+if s.get("alive") is not True or s.get("stale") is not False:
+    sys.exit(1)
+if s.get("connected") and s.get("room_joined") and s.get("catchup_complete"):
     print("connected: true")
-elif s.get("ok") and s.get("daemon") == "running":
+else:
     print("daemon running; leaving reconnect to daemon")
 ' 2>/dev/null)"
         if [ -n "$HEALTH" ]; then

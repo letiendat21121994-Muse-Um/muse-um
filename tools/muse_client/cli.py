@@ -274,7 +274,8 @@ def cmd_daemon(args: argparse.Namespace) -> int:
         run_daemon(state_dir=state_dir)
         return 0
     if args.action == "restart":
-        result = daemon_restart(state_dir, timeout=args.timeout)
+        result = daemon_restart(state_dir, timeout=args.timeout,
+                                preserve_session=args.preserve_session)
         print(json.dumps(result))
         return 0 if result["ok"] else 1
     if args.action == "start":
@@ -301,6 +302,9 @@ def cmd_daemon(args: argparse.Namespace) -> int:
             print(json.dumps(status))
             return 0
         print(f"daemon: {status.get('daemon')}")
+        print(f"alive: {str(status['alive']).lower()} (pid: {status.get('pid')})")
+        if status["liveness_reason"]:
+            print(f"liveness: {status['liveness_reason']}")
         print(f"connected: {str(status.get('connected', False)).lower()}")
         print(f"room_joined: {str(status.get('room_joined', False)).lower()}")
         print(f"session: {'active' if status.get('session') else 'none'}")
@@ -634,6 +638,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="daemon action (_run is internal)",
     )
     p_daemon.add_argument("--timeout", type=float, default=60.0)
+    p_daemon.add_argument("--preserve-session", action="store_true",
+                          help="restart without backing up or replacing the saved session")
     p_daemon.add_argument("--json", action="store_true")
     p_daemon.set_defaults(func=cmd_daemon)
 

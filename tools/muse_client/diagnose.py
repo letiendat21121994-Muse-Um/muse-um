@@ -38,7 +38,7 @@ from websockets.proxy import get_proxy, parse_proxy
 from websockets.uri import parse_uri
 
 from .client import PROXY_ENV, RELAY_URL_ENV, RelayClient, RelayError, relay_url_to_ws
-from .daemon import daemon_call, daemon_pid, pid_alive
+from .daemon import daemon_call, daemon_pid, evaluate_liveness, pid_alive
 from .state import DAEMON_STATUS_FILE, get_state_dir, load_session, state_path
 from .token_crypto import has_saved_token, load_token
 
@@ -596,15 +596,20 @@ def check_daemon(report: Report, target: Target | None, state_dir: Path, timeout
                    "restart the daemon from a shell with the right MUSE_UM_RELAY_URL")
     if live is None or not live.get("ok"):
         status = _read_json(state_path(DAEMON_STATUS_FILE, state_dir))
-        age = time.time() - float(status.get("updated_at") or 0)
+        age = evaluate_liveness(status)["heartbeat_age_s"]
         if pid_alive(pid):
             report.add("daemon", FAIL, "daemon process is alive but its socket does not answer",
                        "the daemon is hung", RECOVER)
         else:
-            stale = f"; last status written {age:.0f}s ago" if status.get("updated_at") else ""
+            stale = f"; last status written {age:.0f}s ago" if age is not None else ""
             report.add("daemon", FAIL, f"daemon is not running{stale}",
                        "the daemon stopped (VM restart, crash) and nothing restarted it",
                        RECOVER)
+        return
+    liveness = evaluate_liveness(live)
+    if not liveness["alive"]:
+        report.add("daemon", FAIL, "daemon socket responds but liveness failed",
+                   liveness["liveness_reason"], RECOVER)
         return
     if not live.get("connected"):
         last = live.get("last_error") or "none"

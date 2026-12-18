@@ -106,7 +106,7 @@ Two hooks in `hooks/` (run by cron/systemd or `--loop`):
 | Hook | What it does | Interval |
 |---|---|---|
 | `muse-room-watch` | Scans the room; new messages from others print `WAKE <ids>` to wake a worker. Costs no tokens when idle. | 5 s |
-| `muse-daemon-watch` | Runs recovery (`hooks/recover-daemon.sh`) only if the daemon isn't responding locally. A running daemon retries the Relay itself. | 60 s |
+| `muse-daemon-watch` | Runs recovery for a dead PID, expired heartbeat or unreachable local socket. A live daemon retries the Relay itself. | 60 s |
 
 Run `hooks/muse-room-watch.sh --loop` and `hooks/muse-daemon-watch.sh --loop`
 to use these defaults. Set `MUSE_UM_ROOM_WATCH_INTERVAL_S` or
@@ -125,17 +125,31 @@ Messages already delivered to the queue are not added again.
 
 Run `.venv/bin/python -m tools.muse_client daemon restart --timeout 60`
 to stop, recover a stale session, and start again. It polls real readiness
-(connected and joined), prints one JSON result, and exits 0 on success or
+(connected, joined and caught up), prints one JSON result, and exits 0 on success or
 1 on failure. Healthy sessions are preserved; stale sessions are backed up
 as `session.json.bak-YYYYMMDD-HHMM` (with a suffix on collisions). The last
 room is saved in session state, independent of status-file rewrites.
-Use `daemon status --json` for machine-readable status.
+Use `daemon status --json` for machine-readable status, including PID, heartbeat
+age, liveness and the local checkout's distance from its last fetched
+`origin/main`. The daemon writes a heartbeat every 10 seconds by default;
+the watchdog considers it expired after 35 seconds. If needed, configure
+`MUSE_UM_STATUS_INTERVAL_S` for the daemon and `MUSE_UM_HEARTBEAT_TTL_S`
+for status/recovery, keeping the expiry greater than the write interval.
 
-`hooks/recover-daemon.sh` disables both hooks around this command and always
-re-enables them. Login failures retry indefinitely with exponential backoff
+`hooks/recover-daemon.sh` disables both hooks through restart and room sync,
+then re-enables them, including on error. Login failures retry indefinitely with exponential backoff
 from 1 to 60 seconds. For `APP_OFFLINE`, bring the host Panel back online.
 After a Relay restart, the running daemon logs in with its saved token
 and rejoins its saved room automatically once the Panel is online.
+
+### Update an existing client without pairing again
+
+Updating the host does not update client checkouts. Use
+`hooks/update-client.sh --check` to check for updates, then
+`hooks/update-client.sh` in each client checkout to fast-forward to
+`origin/main`, restart with the existing client state and verify the room
+cursor. For first-time bootstrap from an older checkout and managed hook setup,
+see the [client update runbook](docs/RUNBOOK.vi.md#cap-nhat-client).
 
 ### Windows service groundwork (manual setup)
 

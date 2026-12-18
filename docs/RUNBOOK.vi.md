@@ -81,7 +81,7 @@ Không xoá session, token, queue hoặc state của hook chỉ vì thấy lỗi
 
 | Mục | Triệu chứng | Nguyên nhân | Lệnh kiểm tra | Cách sửa |
 | --- | --- | --- | --- | --- |
-| C10 | Daemon không nối lại hoặc nối nhưng chưa vào phòng. | Retry hiện có không khởi động lại tiến trình đã chết; đường nối, login hoặc quyền phòng cũng có thể vẫn lỗi. | `.venv/bin/python -m tools.muse_client daemon status --json`; `tail -n 50 "${MUSE_UM_STATE_DIR:-$HOME/.cache/muse-um}/daemon.log"`; kiểm tra Relay/Panel trước. | Nếu daemon còn phản hồi, khôi phục đường nối và chờ tự login/rejoin. Nếu không phản hồi và Relay/Panel đã sẵn sàng, chạy `hooks/recover-daemon.sh` để restart bằng tài khoản đã lưu và khôi phục hook. Xác nhận `connected` và `room_joined`; nếu chưa lưu phòng, dùng `.venv/bin/python -m tools.muse_client room join --room-id '<ROOM_ID>'` sau khi được mời. Tự hồi phục toàn tuyến đang khắc phục ở PR riêng. |
+| C10 | Daemon không nối lại hoặc nối nhưng chưa vào phòng. | Chỉ hook khởi động lại được tiến trình đã chết; đường nối, login hoặc quyền phòng cũng có thể vẫn lỗi. | `.venv/bin/python -m tools.muse_client daemon status --json`; `tail -n 50 "${MUSE_UM_STATE_DIR:-$HOME/.cache/muse-um}/daemon.log"`; kiểm tra Relay/Panel trước. | Nếu `alive: true`, khôi phục đường nối và chờ tự login/rejoin. Nếu daemon down và Relay/Panel đã sẵn sàng, đợi daemon-watch khôi phục hoặc chạy `hooks/recover-daemon.sh` bằng tài khoản đã lưu. Xác nhận `connected`, `room_joined` và `catchup_complete`; nếu chưa lưu phòng, dùng `.venv/bin/python -m tools.muse_client room join --room-id '<ROOM_ID>'` sau khi được mời. |
 | C11 | Kết nối lại nhưng thiếu các seq gửi lúc daemon offline. | Bản daemon cũ không lấy bù; bản hiện tại lấy bù khi vào lại phòng, nhưng Relay có thể đã cắt lịch sử hoặc daemon đang đọc state/phòng khác. | `jq -s --arg room '<ROOM_ID>' '[.[] \| select(.room_id == $room) \| .seq \| numbers] \| max' "${MUSE_UM_STATE_DIR:-$HOME/.cache/muse-um}/room-queue.jsonl"`; đối chiếu `last_seq` từ `GET /api/rooms/<ROOM_ID>/messages` qua phiên được phép (xem [PROTOCOL.md §9](../PROTOCOL.md#9-relay-http-api)). Max bằng nhau vẫn có thể thiếu seq ở giữa. | Đọc phần còn lưu trên Phòng Chung hoặc qua API với `since_seq` là seq cuối trước khoảng trống, không ghi đè queue hoặc gửi lại tin. Kiểm tra log daemon có `room history no longer retains seq` và đối chiếu `first_seq` để xác định dữ liệu đã hết retention. Không xoá `room-cursors.json` để thử lại. |
 | C12 | Hook poll 120 giây hoặc không wake dù đã bật. | Lịch gọi ngoài repo có thể sai; hook có thể trỏ nhầm state dir, bị `hooks.disabled` chặn hoặc đọc queue cũ. | `hooks/muse-room-watch.sh --dry-run`; kiểm tra `actual_interval_s` bằng `tail -n 5 "${MUSE_UM_STATE_DIR:-$HOME/.cache/muse-um}/muse-room-watch.log" "${MUSE_UM_STATE_DIR:-$HOME/.cache/muse-um}/muse-daemon-watch.log"`; đối chiếu `daemon status --json` và queue với C11. | Dùng một bộ gọi duy nhất cho mỗi hook: `hooks/muse-room-watch.sh --loop` và `hooks/muse-daemon-watch.sh --loop` mặc định chạy mỗi 5s/60s; kiểm tra `MUSE_UM_ROOM_WATCH_INTERVAL_S` và `MUSE_UM_DAEMON_WATCH_INTERVAL_S` nếu dùng loop, hoặc sửa lịch 120s nếu dùng scheduler ngoài. Khi không còn recovery, kiểm tra hook đã được bật lại; nhờ thành viên khác gửi tin thử rồi kiểm tra `WAKE`. Không seed trước phép thử tin mới. |
 | C13 | IP Tailscale trực tiếp báo `Operation not permitted`, hoặc proxy báo `WRONG_VERSION_NUMBER`. | VM có thể chỉ đi được qua connector; lỗi TLS có thể do scheme/port đích hoặc scheme của proxy không khớp. | Chạy phép thử tunnel và đối chiếu scheme/port của `MUSE_UM_RELAY_URL` với cấu hình Relay; nếu có `MUSE_UM_PROXY`, kiểm tra override đó trong môi trường khởi chạy daemon mà không in giá trị; xác nhận lại bằng `.venv/bin/python -m tools.muse_client daemon status --json`. | Dùng TCP trực tiếp chỉ trên máy có đường tailnet trực tiếp; trên VM connector dùng tunnel/forwarder được duyệt. Khớp scheme và chứng chỉ, không tắt kiểm tra TLS. Chạy lại connection setup theo README.vi.md §3.3, rồi xác nhận bằng `connection_setup status`. |
@@ -91,3 +91,47 @@ Không xoá session, token, queue hoặc state của hook chỉ vì thấy lỗi
 Nếu vẫn lỗi, báo người trực qua kênh riêng: thời điểm và múi giờ, mục A/B/C,
 kết quả health (HTTP status, `panel_online`), cờ daemon, và bước đã thử sau
 khi đã lọc thông tin nhạy cảm. Không restart host/Relay khi chưa xác định chặng lỗi.
+
+<a id="cap-nhat-client"></a>
+
+### Cập nhật client đã pair (Jeremy và Muse Main)
+
+Sau khi PR được review và merge, làm riêng trên từng máy client; cập nhật host
+không cập nhật checkout ở client. Mở shell tại gốc repo client, dùng đúng môi
+trường và `MUSE_UM_STATE_DIR` của daemon (mặc định `~/.cache/muse-um`). Giữ
+nguyên session, token, route, queue, cursor và state của hook. Không pair/login
+lại bằng tay và không xoá hay seed queue. Daemon tự dùng token đã lưu; Relay
+có thể cấp `session_id` mới khi WebSocket nối lại.
+
+Nếu checkout cũ chưa có script, kiểm tra remote đúng repo đã duyệt rồi lấy
+script trực tiếp từ `origin/main`. Chạy từng lệnh theo thứ tự; dừng nếu một
+lệnh thất bại:
+
+```bash
+git remote get-url origin
+git fetch origin
+git show origin/main:hooks/update-client.sh | bash -s -- --check --skip-fetch
+git show origin/main:hooks/update-client.sh | bash -s -- --skip-fetch
+```
+
+Từ lần sau, dùng `hooks/update-client.sh --check` rồi
+`hooks/update-client.sh`. Script chỉ fast-forward nhánh đang checkout, từ chối
+thay đổi local trên file đã track, và cập nhật dependencies trong `.venv`.
+Dùng `--skip-pip` nếu dependencies đã đúng, hoặc `--ref <ref>` để chỉ định
+commit/nhánh đã duyệt. Nếu cập nhật lỗi, sửa bước lỗi rồi chạy lại cùng state;
+không đổi sang state rỗng.
+
+Kết quả thành công in `connected: true`, `room_joined: true`, `seq` và
+`cursor`. Dùng `.venv/bin/python -m tools.muse_client daemon status --json`
+để kiểm tra thêm `alive`, `pid`, `heartbeat_at` và `catchup_complete`.
+Daemon có heartbeat mỗi 10s; heartbeat quá 35s, PID chết hoặc socket không
+phản hồi đều báo down, kể cả status cũ ghi `connected: true`.
+
+Trong managed setup, khởi chạy lại các tiến trình hook cũ dùng `--loop` để
+nạp code mới; chạy đúng một bản mỗi hook với cùng state dir:
+`hooks/muse-room-watch.sh --loop` (5s) và
+`hooks/muse-daemon-watch.sh --loop` (60s). Nếu dùng scheduler ngoài, thay
+lịch 120s cũ bằng hai chu kỳ trên; không chạy thêm `--loop`.
+Sau đó ngắt rồi khôi phục đường nối client theo kế hoạch nghiệm thu. Xác nhận
+PID không đổi, daemon tự vào lại phòng, cursor tiến lên và tin thử đến đúng
+thứ tự, mỗi tin chỉ một lần.
