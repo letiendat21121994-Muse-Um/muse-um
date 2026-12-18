@@ -64,8 +64,9 @@ if ! git merge --ff-only "$TARGET"; then
     client daemon start || true
     fail "fast-forward failed; attempted to resume the existing daemon"
 fi
-if [ "$PIP" -eq 1 ]; then
-    "$CLIENT_PY" -m pip install -r requirements.txt
+if [ "$PIP" -eq 1 ] && ! "$CLIENT_PY" -m pip install -r requirements.txt; then
+    client daemon start || true
+    fail "dependency installation failed; attempted to resume the daemon"
 fi
 client daemon restart --preserve-session
 SYNC_OUT="$(client room sync --json)"
