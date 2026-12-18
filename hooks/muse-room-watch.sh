@@ -62,7 +62,8 @@ scan_once() {
     # Đồng bộ trạng thái sống trước khi đọc queue để tránh đọc hàng đợi local cũ
     # (CLI tự chọn đường kết nối; --dry-run không ghi file).
     if [ "$DRY_RUN" -eq 0 ] && [ -f "$TOKEN_FILE" ]; then
-        (cd "$REPO_DIR" && "$CLIENT_PY" -m tools.muse_client room sync >/dev/null 2>&1) || return 0
+        (cd "$REPO_DIR" && "$CLIENT_PY" -m tools.muse_client room sync >/dev/null 2>&1) ||
+            [ "$SEED" -eq 1 ] || return 0
     fi
 
     # Tài khoản của mình (để loại tin do mình gửi). Không có session -> coi
