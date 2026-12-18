@@ -17,7 +17,10 @@ fi
 # Tắt cả 2 hook; luôn bật lại kể cả khi khôi phục thất bại.
 mkdir -p "$STATE_DIR" || exit 1
 if ! (set -C; : > "$DISABLED_FILE") 2>/dev/null; then
-    [ -f "$DISABLED_FILE" ] && exit 0
+    if [ -f "$DISABLED_FILE" ]; then
+        echo "recover-daemon: hooks already disabled ($DISABLED_FILE); skipping recovery" >&2
+        exit 1
+    fi
     echo "recover-daemon: could not pause hooks" >&2
     exit 1
 fi
