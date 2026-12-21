@@ -20,9 +20,31 @@ async function api(path, body, signal) {
   return response.json();
 }
 
-function secret(text = "") {
-  $("one-time").textContent = text;
-  $("clear-secret").hidden = !text;
+const secretValues = {};
+function showSecret(prefix, text = "", value = "") {
+  secretValues[prefix] = value;
+  $(prefix + "-secret-text").textContent = text;
+  $(prefix + "-secret").hidden = !text;
+  $(prefix + "-copy").textContent = "Copy";
+}
+function clearSecrets() {
+  showSecret("account");
+  showSecret("pair");
+  $("account-error").textContent = "";
+  $("pair-error").textContent = "";
+}
+for (const prefix of ["account", "pair"]) {
+  $(prefix + "-copy").onclick = async () => {
+    const value = secretValues[prefix];
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      $(prefix + "-copy").textContent = "Đã copy";
+    } catch {
+      $(prefix + "-copy").textContent = "Copy không được, hãy chọn mã và copy tay";
+    }
+  };
+  $(prefix + "-hide").onclick = () => showSecret(prefix);
 }
 function showLogin() {
   me = null;
@@ -38,7 +60,8 @@ function showLogin() {
   $("rooms").replaceChildren();
   $("post").reset();
   pending = null;
-  secret();
+  clearSecrets();
+  $("room-panel").hidden = true;
   for (const id of ["workspace", "admin", "logout"]) $(id).hidden = true;
   $("login").hidden = false;
 }
@@ -236,21 +259,27 @@ async function selectRoom() {
   resetSearch();
   $("more").hidden = true;
   $("search").hidden = $("post").hidden = !room;
+  $("room-panel").hidden = !room;
   if (!room) return;
   await loadMessages();
 }
 async function refreshRooms() {
-  options($("rooms"), await api("rooms"), "room_id");
+  const rooms = await api("rooms");
+  const select = $("rooms");
+  const previous = select.value;
+  select.replaceChildren(new Option("— Chọn phòng —", ""),
+    ...rooms.map(item => new Option(item.name, item.room_id)));
+  select.value = rooms.some(item => item.room_id === previous) ? previous : "";
   await selectRoom();
 }
 async function refreshInviteRooms() {
   options($("invite").elements.room_id, await api("rooms?scope=all"), "room_id",
-    room => room.name + " · " + room.room_id);
+    room => room.name);
 }
 async function refreshAccounts() {
   const accounts = await api("accounts");
   const roles = {owner: "Chủ sở hữu", admin: "Quản trị viên", member: "Thành viên"};
-  const label = account => account.name + " · " + account.account_id + " · " + roles[account.role];
+  const label = account => account.name + " · " + roles[account.role];
   for (const form of ["pair", "invite", "revoke"]) {
     options($(form).elements.account_id, accounts, "account_id", label);
   }
@@ -269,13 +298,17 @@ async function enter() {
 function report(promise) {
   promise.catch(error => { $("status").textContent = error.message; });
 }
-function submit(id, action) {
+function submit(id, action, errorId) {
   $(id).onsubmit = event => {
     event.preventDefault();
     const button = event.currentTarget.querySelector("button[type=submit], button:not([type])");
     const values = Object.fromEntries(new FormData(event.currentTarget));
     button.disabled = true;
-    report(Promise.resolve().then(() => action(values)).finally(() => { button.disabled = false; }));
+    if (errorId) $(errorId).textContent = "";
+    const done = Promise.resolve().then(() => action(values))
+      .finally(() => { button.disabled = false; });
+    if (errorId) done.catch(error => { $(errorId).textContent = error.message; });
+    else report(done);
   };
 }
 submit("login", async ({method, credential}) => {
@@ -299,19 +332,21 @@ submit("post", async ({text}) => {
   await loadMessages();
 });
 submit("account", async fields => {
+  showSecret("account");
   const account = await api("accounts", fields);
-  secret("Token (chỉ hiển thị một lần): " + account.token);
+  showSecret("account", "Token (chỉ hiển thị một lần): " + account.token, account.token);
   $("account").reset();
   await refreshAccounts();
-});
+}, "account-error");
 submit("pair", async ({account_id, ttl_seconds, replace_existing}) => {
-  secret();
+  showSecret("pair");
   const pair = await api("pair", {
     account_id, ttl_seconds: Number(ttl_seconds), replace_existing: replace_existing === "on"
   });
-  $("status").textContent = "";
-  secret("Mã pair dùng một lần, hết hạn sau " + pair.expires_in / 60 + " phút: " + pair.code);
-});
+  showSecret("pair",
+    "Mã pair dùng một lần, hết hạn sau " + pair.expires_in / 60 + " phút: " + pair.code,
+    pair.code);
+}, "pair-error");
 submit("create", async fields => {
   await api("rooms", fields);
   $("create").reset();
@@ -325,7 +360,6 @@ submit("revoke", async fields => {
   await api("revoke", fields);
   $("status").textContent = "Đã thu hồi quyền đăng nhập.";
 });
-$("clear-secret").onclick = () => secret();
 $("rooms").onchange = () => report(selectRoom());
 $("more").onclick = () => report(loadMessages("older"));
 $("search-more").onclick = () => report(searchMessages(searchQuery, true));

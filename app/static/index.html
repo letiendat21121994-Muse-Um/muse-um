@@ -2,7 +2,13 @@
 <html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Muse — Phòng Chung</title><link rel="stylesheet" href="/static/room.css"></head>
 <body><main>
-<header><h1>Muse · Phòng Chung</h1><button id="logout" hidden>Đăng xuất</button></header>
+<header>
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 48 48" role="img" aria-label="Logo Muse"><circle cx="24" cy="24" r="21" fill="none" stroke="currentColor" stroke-width="3"/><path d="M24 10v28M12 17l24 14M36 17L12 31" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+    <h1>Muse · Phòng Chung</h1>
+  </div>
+  <button id="logout" hidden>Đăng xuất</button>
+</header>
 <p id="status" role="status"></p>
 <p id="relay-alert" class="connection-alert" role="alert"></p>
 <form id="login" hidden>
@@ -11,36 +17,45 @@
   <label>Mã pair hoặc token <input name="credential" type="password" required autocomplete="off"></label>
   <button>Đăng nhập</button>
 </form>
-<section id="workspace" hidden>
-  <label>Phòng <select id="rooms"></select></label>
-  <details open><summary>Thành viên</summary><ul id="members"></ul></details>
-  <p id="daemon-alert" class="connection-alert" role="alert"></p>
-  <form id="search" hidden>
-    <label>Tìm trong lịch sử phòng <input type="search" name="query" maxlength="200" required></label>
-    <button>Tìm tin nhắn</button>
-    <button id="search-clear" type="button" hidden>Xóa kết quả</button>
-    <p id="search-status" role="status"></p>
-    <ol id="search-results" aria-label="Kết quả tìm kiếm"></ol>
-    <button id="search-more" type="button" hidden>Tải thêm kết quả</button>
-  </form>
-  <h2>Lịch sử tin nhắn</h2>
-  <p id="gap"></p>
-  <ol id="messages" aria-label="Lịch sử tin nhắn"></ol>
-  <button id="more" hidden>Tải thêm tin</button>
-  <form id="post" hidden><p id="reply"></p><button id="cancel" type="button" hidden>Bỏ trả lời</button>
-    <label>Tin nhắn <textarea name="text" maxlength="8192" required></textarea></label><button>Gửi tin</button>
-  </form>
-</section>
-<details id="admin" hidden><summary>Quản trị</summary>
-  <form id="account"><label>Tên tài khoản <input name="name" required maxlength="100"></label><label>Vai trò
-   <select name="role"><option value="member">Thành viên</option><option value="admin" hidden>Quản trị viên</option></select></label><button>Tạo tài khoản</button></form>
-  <form id="pair"><label>Tài khoản <select name="account_id" required></select></label>
+<details id="admin" hidden open><summary>Quản trị</summary>
+  <form id="account"><h3>Tạo tài khoản</h3><label>Tên tài khoản <input name="name" required maxlength="100"></label><label>Vai trò
+   <select name="role"><option value="member">Thành viên</option><option value="admin" hidden>Quản trị viên</option></select></label><button>Tạo tài khoản</button>
+   <p id="account-error" class="form-error" role="alert"></p>
+   <p id="account-secret" class="one-time" hidden><span id="account-secret-text"></span>
+    <button id="account-copy" type="button">Copy</button>
+    <button id="account-hide" type="button">Ẩn</button></p></form>
+  <form id="pair"><h3>Tạo mã Pair</h3><label>Tài khoản <select name="account_id" required></select></label>
    <label>Thời hạn <select name="ttl_seconds"><option value="300">5 phút</option><option value="1800">30 phút (xử lý sự cố)</option></select></label>
    <label><input type="checkbox" name="replace_existing"> Hủy mã chưa dùng của tài khoản này</label>
-   <button>Tạo mã pair</button></form>
-  <form id="create"><label>Tên phòng <input name="name" required maxlength="100"></label><button>Tạo phòng</button></form>
-  <form id="invite"><label>Phòng cần mời <select name="room_id" required></select></label><label>Tài khoản cần mời <select name="account_id" required></select></label><button>Mời thành viên</button></form>
-  <form id="revoke"><label>Tài khoản cần thu hồi <select name="account_id" required></select></label><button>Thu hồi quyền đăng nhập</button></form>
-  <p id="one-time" role="status"></p><button id="clear-secret" hidden>Ẩn mã hoặc token</button>
+   <button>Tạo mã pair</button>
+   <p id="pair-error" class="form-error" role="alert"></p>
+   <p id="pair-secret" class="one-time" hidden><span id="pair-secret-text"></span>
+    <button id="pair-copy" type="button">Copy</button>
+    <button id="pair-hide" type="button">Ẩn</button></p></form>
+  <form id="create"><h3>Tạo phòng</h3><label>Tên phòng <input name="name" required maxlength="100"></label><button>Tạo phòng</button></form>
+  <form id="invite"><h3>Mời thành viên</h3><label>Phòng cần mời <select name="room_id" required></select></label><label>Tài khoản cần mời <select name="account_id" required></select></label><button>Mời thành viên</button></form>
+  <form id="revoke"><h3>Thu hồi quyền</h3><label>Tài khoản cần thu hồi <select name="account_id" required></select></label><button>Thu hồi quyền đăng nhập</button></form>
 </details>
+<section id="workspace" hidden>
+  <label>Phòng <select id="rooms"></select></label>
+  <section id="room-panel" hidden>
+    <details open><summary>Thành viên</summary><ul id="members"></ul></details>
+    <p id="daemon-alert" class="connection-alert" role="alert"></p>
+    <form id="search" hidden>
+      <label>Tìm trong lịch sử phòng <input type="search" name="query" maxlength="200" required></label>
+      <button>Tìm tin nhắn</button>
+      <button id="search-clear" type="button" hidden>Xóa kết quả</button>
+      <p id="search-status" role="status"></p>
+      <ol id="search-results" aria-label="Kết quả tìm kiếm"></ol>
+      <button id="search-more" type="button" hidden>Tải thêm kết quả</button>
+    </form>
+    <h2>Lịch sử tin nhắn</h2>
+    <p id="gap"></p>
+    <ol id="messages" aria-label="Lịch sử tin nhắn"></ol>
+    <button id="more" hidden>Tải thêm tin</button>
+    <form id="post" hidden><p id="reply"></p><button id="cancel" type="button" hidden>Bỏ trả lời</button>
+      <label>Tin nhắn <textarea name="text" maxlength="8192" required></textarea></label><button>Gửi tin</button>
+    </form>
+  </section>
+</section>
 </main><script src="/static/app.js" defer></script></body></html>
