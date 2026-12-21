@@ -41,6 +41,39 @@ daemon. Dùng `--no-login` trước lần pair đầu; vẫn lọc kết quả t
 | A3 | `WinError 1225`, health trả `panel_online: false`. | Panel gọi loopback trong khi Relay chỉ bind địa chỉ Tailscale, hoặc URL/port/scheme không khớp. | `tailscale ip -4`; đối chiếu `RELAY_HOST`, `RELAY_PORT` và URL override trong `windows-host.json`; `Get-Content -LiteralPath .\windows-panel.log -Tail 50`. | Để launcher lấy URL từ bind/port khi dùng HTTP; nếu dùng HTTPS, đặt `MUSE_UM_RELAY_URL` đúng hostname và port, với chứng chỉ hợp lệ. Kiểm tra cùng `RELAY_PANEL_KEY` trên hai tiến trình mà không in giá trị; chạy lại task Panel và xác nhận health. Kiểm tra trước khi start đang khắc phục ở PR riêng. |
 | A4 | Launcher cũ đóng im lặng; thiếu Python, `.venv` hoặc `websockets`; repo nằm trong đường dẫn có dấu cách. | Môi trường Python chưa sẵn sàng hoặc launcher cũ trích dẫn đường dẫn sai. | `py -3.12 --version`; `Test-Path -LiteralPath .\.venv\Scripts\python.exe`; `& ".\.venv\Scripts\python.exe" -c "import websockets, cryptography"`; xem `windows-relay.log` và `windows-panel.log` nếu đã được tạo. | Dùng Windows PowerShell theo [QUICKSTART.md](../QUICKSTART.md): `py -3.12 -m venv .venv`, rồi `& ".\.venv\Scripts\python.exe" -m pip install -r requirements.txt`. Đăng ký `windows-autostart.ps1` từ repo thay cho launcher cũ; nếu chưa có log, đọc lỗi đăng ký trong terminal. Cải tiến launcher/preflight đang khắc phục ở PR riêng. |
 
+### Watchdog, dừng task và nghiệm thu ngắt Relay thật
+
+Task `Muse-UM Watchdog` chạy thẳng `.venv\Scripts\python.exe -u -m
+tools.windows_host watchdog` (không qua PowerShell wrapper). Sau khi cập
+nhật code trên host, chạy lại `windows-autostart.bat` ở chế độ Register
+bằng PowerShell admin để task nhận action mới; chỉ chép code rồi Start task
+cũ thì action cũ vẫn còn. Dừng task phải tắt cả Relay và Panel con:
+
+```powershell
+Stop-ScheduledTask -TaskName 'Muse-UM Watchdog'
+Start-Sleep 5
+Invoke-RestMethod -Uri "$RelayUrl/health" -TimeoutSec 5   # phải lỗi kết nối
+Start-ScheduledTask -TaskName 'Muse-UM Watchdog'
+Start-Sleep 15
+Invoke-RestMethod -Uri "$RelayUrl/health" -TimeoutSec 5   # status ok, panel_online true
+```
+
+Nghiệm thu ngắt Relay thật đạt khi health sập sau khi dừng task, tự hồi
+phục sau khi Start task, `host_watchdog` trong health báo relay/panel
+`online: true`, `alert: false`, và lịch sử phòng/seq nguyên vẹn, daemon
+của từng thành viên tự nối lại không pair lại. Nếu health vẫn ok sau khi
+dừng task, Relay/Panel cũ đang sống sót ngoài quản lý: kiểm tra tiến trình
+python chạy `relay.main`/`app.panel` trên host, tắt chúng thủ công hoặc
+restart Windows, rồi chạy lại Register. Watchdog bản mới nhận diện Relay
+đang phục vụ `/health` mà không phải tiến trình con của nó, ghi log
+"Adopted an existing Relay" và báo trạng thái theo health thật thay vì
+spawn trùng; nhưng Relay được tiếp quản như vậy không chết theo task, nên
+vẫn phải đưa về cặp được quản lý bằng cách trên. Giết riêng tiến trình
+Relay con thì watchdog tự dựng lại và health hồi phục trong khoảng một
+phút; nếu `host_watchdog` báo offline/alert kéo dài trong khi health ok,
+đó là trạng thái lệch cần báo người trực kèm thời điểm, không tự pair lại
+hay xoá state.
+
 Demo một máy: log là `.quickstart/relay.log` và `.quickstart/panel.log`;
 xem cách chuẩn bị và chạy [quickstart](../QUICKSTART.md). Trên Windows,
 kiểm tra hai task trên, không dùng tên unit systemd giả định.

@@ -84,7 +84,13 @@ try {
             RestartCount = 255
         }
         $Settings = New-ScheduledTaskSettingsSet @TaskSettings
-        $Action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}" -Mode Watchdog' -f $PSCommandPath) -WorkingDirectory $Repo
+        # Run the Python watchdog directly as the task action. Stopping the
+        # task must terminate the watchdog itself so its kill-on-close job
+        # takes Relay/Panel down with it; a PowerShell wrapper survived as
+        # an orphan parent in the 2026-12-21 acceptance run and left
+        # Relay/Panel running unmanaged. Re-run Register after updating
+        # code so existing installs pick up this action.
+        $Action = New-ScheduledTaskAction -Execute $Python -Argument '-u -m tools.windows_host watchdog' -WorkingDirectory $Repo
         Register-ScheduledTask -TaskName 'Muse-UM Watchdog' -Action $Action -Trigger $Trigger -Principal $TaskPrincipal -Settings $Settings -Force | Out-Null
 
         $BackupTriggers = @(
