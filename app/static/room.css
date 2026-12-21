@@ -2,6 +2,9 @@
 body { margin: 0; }
 main { margin: auto; max-width: 55rem; padding: 1rem; }
 header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.brand { display: flex; align-items: center; gap: .75rem; }
+.brand h1 { margin: 0; }
+.logo { width: 2.5rem; height: 2.5rem; flex: none; }
 form, details { margin-block: 1rem; padding: 1rem; border: 1px solid #80808080; border-radius: .5rem; }
 label { display: block; margin-block: .5rem; }
 input, select, textarea, button { font: inherit; }
@@ -13,4 +16,7 @@ textarea { display: block; box-sizing: border-box; width: 100%; min-height: 5rem
 time { font-weight: normal; }
 .connection-alert:not(:empty) { border: 2px solid #a76a12; border-radius: .5rem; padding: .65rem; }
 #messages blockquote { border-inline-start: 3px solid #80808080; margin: .35rem 0; padding-inline-start: .6rem; overflow-wrap: anywhere; }
-#one-time { overflow-wrap: anywhere; }
+.one-time { overflow-wrap: anywhere; border: 2px solid #2e7d32; border-radius: .5rem; padding: .65rem; }
+.one-time span { font-weight: bold; margin-inline-end: .5rem; }
+.form-error:not(:empty) { color: #b3261e; font-weight: bold; }
+#admin form h3 { margin-top: 0; }
