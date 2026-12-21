@@ -209,6 +209,161 @@ class HostTest(unittest.TestCase):
         self.assertIsNot(watchdog.relay.process, old_relay)
         self.assertIsNot(watchdog.panel.process, old_panel)
 
+    def test_watchdog_adopts_existing_relay_and_panel_without_duplicates(self):
+        # 2026-12-21 acceptance: a previous watchdog left Relay+Panel serving
+        # /health; the new watchdog must report them online, not spawn
+        # duplicates that cannot bind and alert forever.
+        config = self.read()
+        watchdog = host.Watchdog(config)
+        health = {"status": "ok", "panel_online": True, "accounts": 3, "rooms": 1}
+        with (patch.object(host, "_listener_present", return_value=True),
+              patch.object(host.HostConfig, "health", return_value=health),
+              patch.object(host, "_start") as start,
+              self.assertLogs(host.LOG, "WARNING") as log):
+            status = watchdog.tick()
+            status = watchdog.tick()
+        self.assertEqual(status["relay"], {"online": True, "alert": False, "down_seconds": 0})
+        self.assertEqual(status["panel"], {"online": True, "alert": False, "down_seconds": 0})
+        start.assert_not_called()
+        self.assertEqual(sum("Adopted an existing Relay" in line for line in log.output), 1)
+
+    def test_watchdog_starts_panel_for_adopted_relay_when_panel_offline(self):
+        config = self.read()
+        watchdog = host.Watchdog(config)
+        health = {"status": "ok", "panel_online": False, "accounts": 3, "rooms": 1}
+        fake_panel = unittest.mock.Mock()
+        fake_panel.poll.return_value = None
+        fake_panel.pid = 4242
+        with (patch.object(host, "_listener_present", return_value=True),
+              patch.object(host.HostConfig, "health", return_value=health),
+              patch.object(host, "_start", return_value=fake_panel) as start):
+            status = watchdog.tick()
+        self.assertTrue(status["relay"]["online"])
+        self.assertFalse(status["panel"]["online"])
+        start.assert_called_once_with(config, "panel")
+
+    def test_watchdog_replaces_adopted_relay_after_it_dies(self):
+        config = self.read()
+        watchdog = host.Watchdog(config)
+        health = {"status": "ok", "panel_online": True, "accounts": 3, "rooms": 1}
+        fake_relay = unittest.mock.Mock()
+        fake_relay.poll.return_value = None
+        fake_relay.pid = 4243
+        with (patch.object(host, "_listener_present", side_effect=[True, False]),
+              patch.object(host.HostConfig, "health",
+                           side_effect=[health, host.PreflightError("down")]),
+              patch.object(host, "_start", return_value=fake_relay) as start):
+            self.assertTrue(watchdog.tick()["relay"]["online"])
+            status = watchdog.tick()
+        self.assertFalse(status["relay"]["online"])
+        self.assertIn(unittest.mock.call(config, "relay"), start.call_args_list)
+
+    def test_register_task_runs_python_watchdog_directly(self):
+        # Stopping the task must terminate the watchdog itself, not a
+        # PowerShell wrapper that orphans Relay/Panel (2026-12-21).
+        script = (host.REPO / "windows-autostart.ps1").read_text(encoding="utf-8")
+        self.assertIn(
+            "New-ScheduledTaskAction -Execute $Python "
+            "-Argument '-u -m tools.windows_host watchdog'",
+            script,
+        )
+        self.assertNotIn("-Mode Watchdog' -f $PSCommandPath", script)
+
+    def test_single_instance_lock_rejects_second_watchdog(self):
+        with host._SingleInstance(self.repo):
+            with self.assertRaisesRegex(host.PreflightError, "already running"):
+                with host._SingleInstance(self.repo):
+                    pass
+        with host._SingleInstance(self.repo):
+            pass
+
+    def test_watchdog_run_stops_children_on_interrupt(self):
+        config = self.read()
+        watchdog = host.Watchdog(config)
+        watchdog.relay.process = unittest.mock.Mock()
+        watchdog.panel.process = unittest.mock.Mock()
+        with (patch.object(watchdog, "tick", side_effect=KeyboardInterrupt),
+              patch.object(host, "_stop") as stop,
+              self.assertRaises(KeyboardInterrupt)):
+            watchdog.run()
+        self.assertEqual(
+            stop.call_args_list,
+            [unittest.mock.call(watchdog.panel.process),
+             unittest.mock.call(watchdog.relay.process)],
+        )
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Requires Linux PR_SET_PDEATHSIG")
+    def test_child_dies_with_watchdog_on_linux(self):
+        parent_code = (
+            "import subprocess, sys, time\n"
+            "from tools.windows_host import _set_pdeathsig\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+            " preexec_fn=_set_pdeathsig)\n"
+            "print(child.pid, flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        env = dict(os.environ, PYTHONPATH=str(host.REPO))
+        parent = subprocess.Popen([sys.executable, "-c", parent_code],
+                                  stdout=subprocess.PIPE, text=True, env=env)
+        try:
+            child_pid = int(parent.stdout.readline())
+            parent.kill()
+            parent.wait(timeout=5)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except OSError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("Child survived watchdog death on Linux")
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait()
+
+    @unittest.skipUnless(sys.platform == "win32", "Requires Windows job objects")
+    def test_child_dies_with_watchdog_job_on_windows(self):
+        # Native acceptance: killing the watchdog process must close the
+        # kill-on-close job and terminate Relay/Panel children with it.
+        parent_code = (
+            "import subprocess, sys, time\n"
+            "from tools import windows_host as host\n"
+            "host._windows_job()\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "host._assign_child_to_job(child)\n"
+            "print(child.pid, flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        env = dict(os.environ, PYTHONPATH=str(host.REPO))
+        parent = subprocess.Popen([sys.executable, "-c", parent_code],
+                                  stdout=subprocess.PIPE, text=True, env=env)
+        try:
+            child_pid = int(parent.stdout.readline())
+            parent.kill()
+            parent.wait(timeout=5)
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                handle = kernel32.OpenProcess(0x1000, False, child_pid)
+                if not handle:
+                    break
+                exit_code = ctypes.c_ulong()
+                kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                kernel32.CloseHandle(handle)
+                if exit_code.value != 259:  # STILL_ACTIVE
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("Child survived watchdog job close on Windows")
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait()
+
     def test_stale_status_is_not_advertised(self):
         path = self.repo / "status.json"
         with patch.object(host_status.time, "time", return_value=100):

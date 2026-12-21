@@ -8,6 +8,7 @@ import ipaddress
 import json
 import logging
 import os
+import signal
 import socket
 import ssl
 import subprocess
@@ -224,17 +225,112 @@ class HostConfig:
             connection.close()
 
 
+_JOB_HANDLE = None
+
+
+def _set_pdeathsig():
+    """Linux: ask the kernel to SIGTERM this child when the watchdog dies."""
+    import ctypes
+
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    if libc.prctl(1, signal.SIGTERM) != 0:  # PR_SET_PDEATHSIG
+        os._exit(1)
+    if os.getppid() == 1:  # watchdog already died before prctl ran
+        os.kill(os.getpid(), signal.SIGTERM)
+
+
+def _assign_child_to_job(process):
+    if sys.platform != "win32" or _JOB_HANDLE is None:
+        return
+    try:
+        import win32job
+
+        win32job.AssignProcessToJobObject(_JOB_HANDLE, process._handle)
+    except Exception:
+        LOG.warning("Cannot assign child pid %d to the watchdog job object.", process.pid)
+
+
 def _start(config, component):
     if component == "relay":
         config.check_bind()
     else:
         config.check_target()
         config.health()
+    kwargs = {}
+    if sys.platform.startswith("linux"):
+        kwargs["preexec_fn"] = _set_pdeathsig
     with (config.repo / f"windows-{component}.log").open("ab") as output:
-        return subprocess.Popen(
+        process = subprocess.Popen(
             [sys.executable, "-u", "-m", MODULES[component]], cwd=config.repo,
             env=config.env, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+            **kwargs,
         )
+    _assign_child_to_job(process)
+    return process
+
+
+def _listener_present(config):
+    """True when something already accepts TCP on the Relay bind address."""
+    try:
+        with socket.create_connection((config.address, config.port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+class _SingleInstance:
+    """Exclusive watchdog lock held for the process lifetime.
+
+    A second watchdog (manual run next to the Scheduled Task) must not
+    spawn a duplicate Relay/Panel pair or fight over the status file.
+    The OS releases the lock when the holder dies, however it dies.
+    """
+
+    def __init__(self, repo):
+        self.path = Path(repo) / "windows-watchdog.lock"
+        self.handle = None
+
+    def __enter__(self):
+        self.handle = self.path.open("a+b")
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                self.handle.seek(0)
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.handle.close()
+            self.handle = None
+            raise PreflightError(
+                "Another Muse-UM watchdog is already running; stop it before starting a second one."
+            ) from None
+        self.handle.seek(0)
+        self.handle.truncate()
+        self.handle.write(f"{os.getpid()}\n".encode())
+        self.handle.flush()
+        return self
+
+    def __exit__(self, *exc):
+        if self.handle is not None:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    self.handle.seek(0)
+                    msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            self.handle.close()
+            self.handle = None
+        return False
 
 
 def _stop(process):
@@ -315,17 +411,39 @@ class Watchdog:
         self.panel = Component()
         self.last_status = None
         self.last_write = 0.0
+        self._adopted_relay = False
+        self._adopted_panel = False
 
     def tick(self):
         health = None
         relay_reason = "Managed Relay process is not running"
-        if self.relay.running:
+        # Probe health even when Relay is not our child: a Relay left over
+        # from a previous watchdog (or started manually) may already serve
+        # the port. Adopt it instead of spawning a duplicate that cannot
+        # bind and reporting offline while /health is fine.
+        if self.relay.running or _listener_present(self.config):
             try:
                 health = self.config.health()
             except PreflightError as exc:
                 relay_reason = str(exc)
-        relay_online = health is not None and self.relay.running
-        panel_online = relay_online and health["panel_online"] and self.panel.running
+        relay_online = health is not None
+        adopted_relay = relay_online and not self.relay.running
+        if adopted_relay and not self._adopted_relay:
+            LOG.warning(
+                "Adopted an existing Relay already serving /health (not a watchdog "
+                "child); status reflects live health and no duplicate will be "
+                "spawned. Stopping the watchdog task will not stop that Relay; "
+                "stop it manually or restart Windows to return to a managed pair."
+            )
+        self._adopted_relay = adopted_relay
+        panel_online = relay_online and health["panel_online"]
+        adopted_panel = panel_online and not self.panel.running
+        if adopted_panel and not self._adopted_panel:
+            LOG.warning(
+                "Adopted an existing Panel already registered with Relay (not a "
+                "watchdog child); no duplicate Panel will be spawned."
+            )
+        self._adopted_panel = adopted_panel
         now = time.monotonic()
         status = {
             "relay": self.relay.advance(self.config, "relay", now, relay_online, True, relay_reason),
@@ -345,16 +463,44 @@ class Watchdog:
         return status
 
     def run(self):
+        def _terminate(signum, frame):
+            raise KeyboardInterrupt
+
+        previous = {}
+        for name in ("SIGTERM", "SIGBREAK"):
+            sig = getattr(signal, name, None)
+            if sig is None:
+                continue
+            try:
+                previous[sig] = signal.signal(sig, _terminate)
+            except (ValueError, OSError):
+                pass
         try:
-            while True:
-                self.tick()
-                time.sleep(POLL_SECONDS)
+            with _SingleInstance(self.config.repo):
+                while True:
+                    self.tick()
+                    time.sleep(POLL_SECONDS)
         finally:
             _stop(self.panel.process)
             _stop(self.relay.process)
+            for sig, handler in previous.items():
+                try:
+                    signal.signal(sig, handler)
+                except (ValueError, OSError):
+                    pass
 
 
 def _windows_job():
+    """Put the watchdog in a kill-on-close job so Relay/Panel die with it.
+
+    The handle is kept in a module global for the process lifetime; when
+    the watchdog process ends for any reason (Task Scheduler stop kills
+    the task action process, which Register now points straight at this
+    Python watchdog), the OS closes the handle and the job terminates
+    every child still in it. Children are also assigned explicitly in
+    _start in case breakaway was inherited.
+    """
+    global _JOB_HANDLE
     if sys.platform != "win32":
         return
     import win32api
@@ -366,7 +512,7 @@ def _windows_job():
         limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, limits)
         win32job.AssignProcessToJobObject(job, win32api.GetCurrentProcess())
-        job.Detach()
+        _JOB_HANDLE = job
     except Exception:
         raise PreflightError("Cannot create the Windows process job; check Scheduled Task permissions and Windows version.") from None
 
