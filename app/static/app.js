@@ -260,6 +260,7 @@ async function selectRoom() {
   $("more").hidden = true;
   $("search").hidden = $("post").hidden = !room;
   $("room-panel").hidden = !room;
+  if (room) $("export").href = "/api/rooms/" + room + "/export";
   if (!room) return;
   await loadMessages();
 }
@@ -287,6 +288,8 @@ async function refreshAccounts() {
 async function enter() {
   me = await api("session", undefined, AbortSignal.timeout(4000));
   $("status").textContent = "Đang đăng nhập: " + me.name;
+  $("post-identity").textContent =
+    "Tin gửi từ đây hiện trong phòng với danh tính: " + me.name;
   $("login").hidden = true;
   $("workspace").hidden = $("logout").hidden = false;
   $("admin").hidden = me.role === "member";

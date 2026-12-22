@@ -64,6 +64,12 @@ except ImportError:  # `python relay/main.py`
 log = logging.getLogger("relay")
 
 MAX_WS_SIZE = 1_048_576
+# A maximum-length room message (65536 chars) as JSON needs well over
+# the old 64 KiB body cap, even ASCII-escaped; 1 MiB covers it.
+MAX_HTTP_BODY = 1024 * 1024
+# room_list pages are trimmed to this JSON size so a page of long
+# non-ASCII messages never exceeds the 1 MB WebSocket/IPC frame limit.
+PAGE_BYTE_BUDGET = 512_000
 PAIR_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I
 PAIR_CODE_LENGTH = 8
 PAIR_TTL_SECONDS = 300
@@ -155,6 +161,7 @@ class RelayState:
     def __init__(self, config: RelayConfig) -> None:
         self.state_file = config.state_file
         self.history_limit = config.history_limit
+        self.max_message_chars = config.max_message_chars
         self.audit_limit = config.audit_limit
         self.max_tokens = config.max_tokens
         self.accounts, self.rooms, self.audit = storage.load(self.state_file, self.history_limit)
@@ -293,11 +300,33 @@ def _peer(connection):
     return (connection.remote_address or ("unknown",))[0]
 
 
+def _fit_page(messages, *, keep_newest):
+    """Trim a page to PAGE_BYTE_BUDGET of JSON, keeping at least one.
+
+    Sizes are measured once per message and accumulated, so trimming a
+    5000-message history stays linear instead of re-serialising the
+    whole page after dropping each message.
+    """
+    sizes = [len(json.dumps(message)) + 2 for message in messages]
+    if sum(sizes) <= PAGE_BYTE_BUDGET:
+        return messages
+    total, keep = 0, 0
+    order = reversed(sizes) if keep_newest else iter(sizes)
+    for size in order:
+        if keep and total + size > PAGE_BYTE_BUDGET:
+            break
+        total += size
+        keep += 1
+    return messages[-keep:] if keep_newest else messages[:keep]
+
+
 def _cursor(room, account_id, since_seq, limit, *, before_seq=None):
     if since_seq is not None:
         messages = [m for m in room["messages"] if m["seq"] > since_seq][:limit]
+        messages = _fit_page(messages, keep_newest=False)
     else:
         messages = [m for m in room["messages"] if before_seq is None or m["seq"] < before_seq][-limit:]
+        messages = _fit_page(messages, keep_newest=True)
     return {"messages": messages, "next_seq": messages[-1]["seq"] if messages else (since_seq or 0),
             "last_seq": room["last_seq"], "ack_seq": room["acks"].get(account_id, 0),
             "first_seq": room["messages"][0]["seq"] if room["messages"] else 1}
@@ -321,8 +350,10 @@ def _post(state, room_id, account_id, text, reply_to, key):
         prior = room["idempotency"].get(account_id, {}).get(key)
         if prior is not None:
             return prior, None
-    if not isinstance(text, str) or not text.strip() or len(text) > 8192:
-        raise ValueError("text must contain 1 to 8192 characters")
+    if (not isinstance(text, str) or not text.strip()
+            or len(text) > state.max_message_chars):
+        raise ValueError(
+            f"text must contain 1 to {state.max_message_chars} characters")
     if reply_to is not None and not any(m["id"] == reply_to for m in room["messages"]):
         raise ValueError("reply_to message not found in room history")
     message = state.append_message(room_id, {
@@ -383,7 +414,7 @@ class RelayServerConnection(ServerConnection):
                     content_length = 0
             elif lowered.startswith(b"transfer-encoding:"):
                 has_transfer_encoding = True
-        if content_length < 0 or (not is_upgrade and content_length > 65536):
+        if content_length < 0 or (not is_upgrade and content_length > MAX_HTTP_BODY):
             self.transport.close()
             return
         if is_upgrade or has_transfer_encoding or content_length == 0:
@@ -569,7 +600,7 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
     if actor is None:
         return _json_response(401, {"error": "login required"})
     role = state.accounts[actor]["role"]
-    room_action = re.fullmatch(r"/api/rooms/([^/]+)/(messages|ack|members|search)", path)
+    room_action = re.fullmatch(r"/api/rooms/([^/]+)/(messages|ack|members|search|export)", path)
     admin_path = (path in {"/api/accounts", "/api/pair", "/api/revoke", "/api/tokens"}
                   or (path == "/api/rooms" and (method == "POST" or param("scope") == "all"))
                   or (path.startswith("/api/rooms/") and path.endswith("/invite")))
@@ -627,8 +658,20 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
                         matches.append(message)
                         if len(matches) == 51:
                             break
-                return _json_response(200, {"messages": matches[:50],
-                                            "next_before_seq": matches[49]["seq"] if len(matches) > 50 else None})
+                page = _fit_page(matches[:50], keep_newest=False)
+                more = len(matches) > len(page)
+                return _json_response(200, {
+                    "messages": page,
+                    "next_before_seq": page[-1]["seq"] if more and page else None})
+            if (action, method) == ("export", "GET"):
+                # Full retained history as JSON Lines for archival; room
+                # members only (checked above), never tokens or pair codes.
+                lines = "".join(
+                    json.dumps(message, ensure_ascii=False) + "\n"
+                    for message in room["messages"])
+                return _http_response(
+                    200, lines.encode("utf-8"),
+                    "application/x-ndjson; charset=utf-8")
             if (action, method) == ("members", "GET"):
                 online, daemons = set(), set()
                 for meta in state.conn_meta.values():
@@ -1126,7 +1169,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
             await _send_result(ws, req_id, "room_list_result", **_cursor(room, account_id, since, limit))
             return
         if limit is None:
-            messages = list(room["messages"])
+            messages = _fit_page(list(room["messages"]), keep_newest=False)
         else:
             if isinstance(limit, bool):
                 await _send_error(ws, req_id, "BAD_MESSAGE", "limit must be an integer")
@@ -1136,7 +1179,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
             except (TypeError, ValueError):
                 await _send_error(ws, req_id, "BAD_MESSAGE", "limit must be an integer")
                 return
-            messages = list(room["messages"][:max(0, limit)])
+            messages = _fit_page(list(room["messages"][:max(0, limit)]), keep_newest=False)
         await _send_result(ws, req_id, "room_list_result", messages=messages)
         return
 

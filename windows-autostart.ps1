@@ -102,6 +102,14 @@ try {
         $BackupSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
         Register-ScheduledTask -TaskName 'Muse-UM Backup' -Action $BackupAction -Trigger $BackupTriggers -Principal $BackupPrincipal -Settings $BackupSettings -Force | Out-Null
 
+        # Separate manual deploy task, outside the watchdog job object:
+        # a deploy launched through the Panel dies with the watchdog it
+        # stops (2026-12-21). Muse Main writes deploy-request.json and
+        # starts this task; tools/windows_deploy.ps1 does the rest.
+        $DeployAction = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "{0}"' -f (Join-Path $Repo 'tools\windows_deploy.ps1')) -WorkingDirectory $Repo
+        $DeploySettings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
+        Register-ScheduledTask -TaskName 'Muse-UM Deploy' -Action $DeployAction -Principal $TaskPrincipal -Settings $DeploySettings -Force | Out-Null
+
         foreach ($Component in 'Relay', 'Panel') {
             $OldTask = Get-ScheduledTask -TaskName "Muse-UM $Component" -ErrorAction SilentlyContinue
             if ($OldTask) {
@@ -112,6 +120,7 @@ try {
         Start-ScheduledTask -TaskName 'Muse-UM Watchdog'
         Write-Launcher 'Registered and started Muse-UM Watchdog (runs at Windows boot without logon).'
         Write-Launcher 'Registered Muse-UM Backup (at logon and daily at 03:00).'
+        Write-Launcher 'Registered Muse-UM Deploy (manual start only, outside the watchdog job).'
     }
     exit 0
 } catch {
