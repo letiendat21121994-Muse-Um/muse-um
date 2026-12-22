@@ -135,6 +135,16 @@ class PageBudgetAndExportTest(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(len(json.dumps(newest["messages"])),
                                  PAGE_BYTE_BUDGET)
 
+    def test_fit_page_large_history_is_fast(self):
+        import time
+        from relay.main import _fit_page
+        messages = [{"seq": i, "text": "x" * 500} for i in range(5000)]
+        start = time.monotonic()
+        page = _fit_page(messages, keep_newest=False)
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertLess(len(page), 5000)
+        self.assertEqual(page[0]["seq"], 0)
+
     def test_http_body_cap_covers_vietnamese_message(self):
         import json
         body = json.dumps({"text": "ế" * 32768},

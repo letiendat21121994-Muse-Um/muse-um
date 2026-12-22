@@ -64,9 +64,9 @@ except ImportError:  # `python relay/main.py`
 log = logging.getLogger("relay")
 
 MAX_WS_SIZE = 1_048_576
-# A maximum-length room message (65536 chars) as UTF-8 JSON needs well
-# over the old 64 KiB body cap; 512 KiB covers it with overhead.
-MAX_HTTP_BODY = 512 * 1024
+# A maximum-length room message (65536 chars) as JSON needs well over
+# the old 64 KiB body cap, even ASCII-escaped; 1 MiB covers it.
+MAX_HTTP_BODY = 1024 * 1024
 # room_list pages are trimmed to this JSON size so a page of long
 # non-ASCII messages never exceeds the 1 MB WebSocket/IPC frame limit.
 PAGE_BYTE_BUDGET = 512_000
@@ -301,10 +301,23 @@ def _peer(connection):
 
 
 def _fit_page(messages, *, keep_newest):
-    """Trim a page to PAGE_BYTE_BUDGET of JSON, keeping at least one."""
-    while len(messages) > 1 and len(json.dumps(messages)) > PAGE_BYTE_BUDGET:
-        messages = messages[1:] if keep_newest else messages[:-1]
-    return messages
+    """Trim a page to PAGE_BYTE_BUDGET of JSON, keeping at least one.
+
+    Sizes are measured once per message and accumulated, so trimming a
+    5000-message history stays linear instead of re-serialising the
+    whole page after dropping each message.
+    """
+    sizes = [len(json.dumps(message)) + 2 for message in messages]
+    if sum(sizes) <= PAGE_BYTE_BUDGET:
+        return messages
+    total, keep = 0, 0
+    order = reversed(sizes) if keep_newest else iter(sizes)
+    for size in order:
+        if keep and total + size > PAGE_BYTE_BUDGET:
+            break
+        total += size
+        keep += 1
+    return messages[-keep:] if keep_newest else messages[:keep]
 
 
 def _cursor(room, account_id, since_seq, limit, *, before_seq=None):
@@ -645,8 +658,11 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
                         matches.append(message)
                         if len(matches) == 51:
                             break
-                return _json_response(200, {"messages": matches[:50],
-                                            "next_before_seq": matches[49]["seq"] if len(matches) > 50 else None})
+                page = _fit_page(matches[:50], keep_newest=False)
+                more = len(matches) > len(page)
+                return _json_response(200, {
+                    "messages": page,
+                    "next_before_seq": page[-1]["seq"] if more and page else None})
             if (action, method) == ("export", "GET"):
                 # Full retained history as JSON Lines for archival; room
                 # members only (checked above), never tokens or pair codes.

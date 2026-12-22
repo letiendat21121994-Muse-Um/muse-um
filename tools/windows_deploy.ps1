@@ -61,11 +61,11 @@ try {
     $WatchdogStopped = $true
     $StopDeadline = (Get-Date).AddSeconds(30)
     while ((Get-Date) -lt $StopDeadline) {
-        $State = (Get-ScheduledTask -TaskName 'Muse-UM Watchdog').State
+        $State = (Get-ScheduledTask -TaskName 'Muse-UM Watchdog' -ErrorAction SilentlyContinue).State
         if ($State -ne 'Running') { break }
         Start-Sleep -Seconds 2
     }
-    if ((Get-ScheduledTask -TaskName 'Muse-UM Watchdog').State -eq 'Running') {
+    if ((Get-ScheduledTask -TaskName 'Muse-UM Watchdog' -ErrorAction SilentlyContinue).State -eq 'Running') {
         throw 'Watchdog did not stop within 30s; deploy aborted.'
     }
     Start-Sleep -Seconds 2
