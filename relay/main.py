@@ -64,6 +64,12 @@ except ImportError:  # `python relay/main.py`
 log = logging.getLogger("relay")
 
 MAX_WS_SIZE = 1_048_576
+# A maximum-length room message (65536 chars) as UTF-8 JSON needs well
+# over the old 64 KiB body cap; 512 KiB covers it with overhead.
+MAX_HTTP_BODY = 512 * 1024
+# room_list pages are trimmed to this JSON size so a page of long
+# non-ASCII messages never exceeds the 1 MB WebSocket/IPC frame limit.
+PAGE_BYTE_BUDGET = 512_000
 PAIR_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I
 PAIR_CODE_LENGTH = 8
 PAIR_TTL_SECONDS = 300
@@ -294,11 +300,20 @@ def _peer(connection):
     return (connection.remote_address or ("unknown",))[0]
 
 
+def _fit_page(messages, *, keep_newest):
+    """Trim a page to PAGE_BYTE_BUDGET of JSON, keeping at least one."""
+    while len(messages) > 1 and len(json.dumps(messages)) > PAGE_BYTE_BUDGET:
+        messages = messages[1:] if keep_newest else messages[:-1]
+    return messages
+
+
 def _cursor(room, account_id, since_seq, limit, *, before_seq=None):
     if since_seq is not None:
         messages = [m for m in room["messages"] if m["seq"] > since_seq][:limit]
+        messages = _fit_page(messages, keep_newest=False)
     else:
         messages = [m for m in room["messages"] if before_seq is None or m["seq"] < before_seq][-limit:]
+        messages = _fit_page(messages, keep_newest=True)
     return {"messages": messages, "next_seq": messages[-1]["seq"] if messages else (since_seq or 0),
             "last_seq": room["last_seq"], "ack_seq": room["acks"].get(account_id, 0),
             "first_seq": room["messages"][0]["seq"] if room["messages"] else 1}
@@ -386,7 +401,7 @@ class RelayServerConnection(ServerConnection):
                     content_length = 0
             elif lowered.startswith(b"transfer-encoding:"):
                 has_transfer_encoding = True
-        if content_length < 0 or (not is_upgrade and content_length > 65536):
+        if content_length < 0 or (not is_upgrade and content_length > MAX_HTTP_BODY):
             self.transport.close()
             return
         if is_upgrade or has_transfer_encoding or content_length == 0:
@@ -1138,7 +1153,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
             await _send_result(ws, req_id, "room_list_result", **_cursor(room, account_id, since, limit))
             return
         if limit is None:
-            messages = list(room["messages"])
+            messages = _fit_page(list(room["messages"]), keep_newest=False)
         else:
             if isinstance(limit, bool):
                 await _send_error(ws, req_id, "BAD_MESSAGE", "limit must be an integer")
@@ -1148,7 +1163,7 @@ async def _dispatch(ws, state: RelayState, meta: dict, data: dict) -> None:
             except (TypeError, ValueError):
                 await _send_error(ws, req_id, "BAD_MESSAGE", "limit must be an integer")
                 return
-            messages = list(room["messages"][:max(0, limit)])
+            messages = _fit_page(list(room["messages"][:max(0, limit)]), keep_newest=False)
         await _send_result(ws, req_id, "room_list_result", messages=messages)
         return
 

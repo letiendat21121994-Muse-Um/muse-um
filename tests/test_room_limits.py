@@ -9,8 +9,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from relay import auth
 from relay.config import load_config
-from relay.main import RelayState, _post
+from relay.main import (
+    MAX_HTTP_BODY, PAGE_BYTE_BUDGET, RelayState, _cursor, _handle_http, _post)
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -58,9 +60,6 @@ class RoomLimitsTest(unittest.TestCase):
         self.assertIn("post-identity", js)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class DeployScriptTest(unittest.TestCase):
     """Deploy must run outside the watchdog job (2026-12-21 incident)."""
@@ -81,3 +80,84 @@ class DeployScriptTest(unittest.TestCase):
                        "*.crt", "*.key",
                        "panel_online"):
             self.assertIn(needle, script)
+
+
+class _Headers:
+    def __init__(self, values):
+        self.values = values
+
+    def get_all(self, name):
+        return [self.values[name]] if name in self.values else []
+
+
+class _Request:
+    def __init__(self, path, headers=None):
+        self.path = path
+        self.method = "GET"
+        self.headers = _Headers(headers or {})
+
+
+class _Connection:
+    http_body = b""
+    remote_address = ("127.0.0.1", 12345)
+
+
+class PageBudgetAndExportTest(unittest.IsolatedAsyncioTestCase):
+    def make_state(self, tmp):
+        config = load_config({"RELAY_STATE_FILE": str(Path(tmp) / "s.json")})
+        state = RelayState(config)
+        for account_id, name in (("acc_owner", "Owner"), ("acc_out", "Out")):
+            state.accounts[account_id] = {
+                "name": name, "role": "owner" if account_id == "acc_owner" else "member",
+                "token_hashes": [auth.digest(account_id + "-token-" + "x" * 32)],
+                "revoked": False, "created_at": None}
+        messages = [{
+            "id": f"msg_{i}", "room_id": "room_1",
+            "author_account_id": "acc_owner", "author_name": "Owner",
+            "text": "ế" * 32768, "reply_to": None, "ts": 0, "seq": i + 1,
+        } for i in range(10)]
+        state.rooms["room_1"] = {
+            "name": "Room", "members": {"acc_owner"}, "messages": messages,
+            "last_seq": 10, "acks": {}, "idempotency": {}}
+        return state
+
+    def test_page_of_long_messages_fits_frame_budget(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self.make_state(tmp)
+            page = _cursor(state.rooms["room_1"], "acc_owner", 0, 10)
+            self.assertGreaterEqual(len(page["messages"]), 1)
+            self.assertLessEqual(len(json.dumps(page["messages"])),
+                                 PAGE_BYTE_BUDGET)
+            self.assertEqual(page["messages"][0]["seq"], 1)
+            newest = _cursor(state.rooms["room_1"], "acc_owner", None, 10)
+            self.assertEqual(newest["messages"][-1]["seq"], 10)
+            self.assertLessEqual(len(json.dumps(newest["messages"])),
+                                 PAGE_BYTE_BUDGET)
+
+    def test_http_body_cap_covers_vietnamese_message(self):
+        import json
+        body = json.dumps({"text": "ế" * 32768},
+                          ensure_ascii=False).encode("utf-8")
+        self.assertGreater(len(body), 65536)
+        self.assertLessEqual(len(body), MAX_HTTP_BODY)
+
+    async def test_export_member_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self.make_state(tmp)
+            path = "/api/rooms/room_1/export"
+            member = await _handle_http(state, _Connection(), _Request(
+                path, {"Authorization": "Bearer acc_owner-token-" + "x" * 32}))
+            self.assertEqual(member.status_code, 200)
+            self.assertEqual(member.body.count(b"\n"), 10)
+            self.assertNotIn(b"token", member.body)
+            outsider = await _handle_http(state, _Connection(), _Request(
+                path, {"Authorization": "Bearer acc_out-token-" + "x" * 32}))
+            self.assertEqual(outsider.status_code, 404)
+            anonymous = await _handle_http(
+                state, _Connection(), _Request(path))
+            self.assertEqual(anonymous.status_code, 401)
+
+
+if __name__ == "__main__":
+    unittest.main()

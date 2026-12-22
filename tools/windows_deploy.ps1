@@ -33,8 +33,10 @@ try {
     if (-not $Staging.StartsWith($Parent + [System.IO.Path]::DirectorySeparatorChar)) {
         throw "Staging directory must sit next to the repo under $Parent."
     }
-    if ($Staging -eq [System.IO.Path]::GetFullPath($Repo)) {
-        throw 'Staging directory must not be the repo itself.'
+    $RepoFull = [System.IO.Path]::GetFullPath($Repo)
+    if ($Staging -eq $RepoFull -or
+        $Staging.StartsWith($RepoFull + [System.IO.Path]::DirectorySeparatorChar)) {
+        throw 'Staging directory must not be the repo or inside it.'
     }
     foreach ($Marker in 'relay\main.py', 'app\static\index.html', 'tools\windows_host.py') {
         if (-not (Test-Path -LiteralPath (Join-Path $Staging $Marker) -PathType Leaf)) {
@@ -50,16 +52,34 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'State backup failed; deploy aborted before stopping anything.' }
 
     Write-Deploy 'Stopping Muse-UM Watchdog.'
-    Stop-ScheduledTask -TaskName 'Muse-UM Watchdog'
+    $Watchdog = Get-ScheduledTask -TaskName 'Muse-UM Watchdog' -ErrorAction SilentlyContinue
+    if ($Watchdog -and $Watchdog.State -eq 'Running') {
+        Stop-ScheduledTask -TaskName 'Muse-UM Watchdog'
+    } else {
+        Write-Deploy 'Watchdog was not running; continuing (rescue deploy).'
+    }
     $WatchdogStopped = $true
-    Start-Sleep -Seconds 3
+    $StopDeadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $StopDeadline) {
+        $State = (Get-ScheduledTask -TaskName 'Muse-UM Watchdog').State
+        if ($State -ne 'Running') { break }
+        Start-Sleep -Seconds 2
+    }
+    if ((Get-ScheduledTask -TaskName 'Muse-UM Watchdog').State -eq 'Running') {
+        throw 'Watchdog did not stop within 30s; deploy aborted.'
+    }
+    Start-Sleep -Seconds 2
 
     Write-Deploy 'Copying code (state, config, secrets and logs excluded).'
     & robocopy $Staging $Repo /E /R:1 /W:1 /NFL /NDL /NJH /NJS `
         /XD .venv node_modules .git __pycache__ `
         /XF windows-host.json relay-state.json relay-state.json.v1.bak `
             deploy-request.json windows-watchdog-status.json `
-            windows-watchdog.lock *.log *.crt *.key | Out-Null
+            windows-watchdog-status.tmp windows-watchdog.lock `
+            .env .env.* session.json session.json.bak-* account.token `
+            token-key root-id room-queue.jsonl daemon-status.json `
+            daemon.sock daemon.pid room-watch-state.json hooks.disabled `
+            .relay-state.json.* *.log *.crt *.key | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "Robocopy failed with exit code $LASTEXITCODE." }
     Write-Deploy "Copy finished (robocopy exit $LASTEXITCODE)."
 
@@ -71,13 +91,22 @@ try {
     $HealthUrl = ([string]$Config.MUSE_UM_RELAY_URL).TrimEnd('/') + '/health'
     $Deadline = (Get-Date).AddSeconds(90)
     $Healthy = $false
+    $RetriedStart = $false
     while ((Get-Date) -lt $Deadline) {
         try {
             $Health = Invoke-RestMethod -Uri $HealthUrl -TimeoutSec 5
             if ($Health.status -eq 'ok' -and $Health.panel_online) { $Healthy = $true; break }
         } catch {
-            Start-Sleep -Seconds 3
+            # Relay not up yet; fall through to the sleep/retry below.
         }
+        if (-not $RetriedStart -and (Get-Date) -gt $Deadline.AddSeconds(-60)) {
+            $RetriedStart = $true
+            Write-Deploy 'Health not up yet; starting watchdog once more.'
+            try { Start-ScheduledTask -TaskName 'Muse-UM Watchdog' } catch {
+                Write-Deploy ("Watchdog start retry failed: " + $_.Exception.Message)
+            }
+        }
+        Start-Sleep -Seconds 3
     }
     if (-not $Healthy) { throw "Relay health did not recover within 90s at $HealthUrl." }
     Write-Deploy "Deploy OK: health ok, panel_online true, accounts=$($Health.accounts), rooms=$($Health.rooms)."
@@ -85,6 +114,7 @@ try {
     exit 0
 } catch {
     Write-Deploy ("Deploy FAILED: " + $_.Exception.Message)
+    Remove-Item -LiteralPath $RequestFile -Force -ErrorAction SilentlyContinue
     if ($WatchdogStopped) {
         Write-Deploy 'Restarting Muse-UM Watchdog after failure.'
         try { Start-ScheduledTask -TaskName 'Muse-UM Watchdog' } catch {
