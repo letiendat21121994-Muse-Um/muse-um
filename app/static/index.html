@@ -49,13 +49,18 @@
       <ol id="search-results" aria-label="Kết quả tìm kiếm"></ol>
       <button id="search-more" type="button" hidden>Tải thêm kết quả</button>
     </form>
+    <form id="post" hidden><h2>Đăng tin vào phòng</h2>
+      <p id="post-identity"></p>
+      <p id="reply"></p><button id="cancel" type="button" hidden>Bỏ trả lời</button>
+      <label>Tin nhắn (tối đa 32.768 ký tự, đủ cho một báo cáo dài)
+        <textarea name="text" maxlength="32768" required></textarea></label>
+      <button>Gửi tin</button>
+    </form>
     <h2>Lịch sử tin nhắn</h2>
+    <p><a id="export" href="#" download="room-archive.jsonl">Tải bản lưu trữ phòng (JSONL)</a></p>
     <p id="gap"></p>
     <ol id="messages" aria-label="Lịch sử tin nhắn"></ol>
     <button id="more" hidden>Tải thêm tin</button>
-    <form id="post" hidden><p id="reply"></p><button id="cancel" type="button" hidden>Bỏ trả lời</button>
-      <label>Tin nhắn <textarea name="text" maxlength="8192" required></textarea></label><button>Gửi tin</button>
-    </form>
   </section>
 </section>
 </main><script src="/static/app.js" defer></script></body></html>

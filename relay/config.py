@@ -7,7 +7,9 @@ Reads the Relay bind settings from the environment (PROTOCOL.md §0):
 - ``RELAY_ALLOW_PUBLIC_BIND`` — must be ``1``/``true`` to allow binding
   ``0.0.0.0``; default ``False``.
 - ``RELAY_STATE_FILE`` — JSON state file, default ``relay-state.json`` at checkout root.
-- ``RELAY_HISTORY_LIMIT`` — maximum retained messages per room, default 500.
+- ``RELAY_HISTORY_LIMIT`` — maximum retained messages per room, default 5000.
+- ``RELAY_MAX_MESSAGE_CHARS`` — maximum characters per room message,
+  default 32768 (long reports in one message instead of split parts).
 
 This module is check layer 1 of 2: :func:`load_config` refuses a public
 bind without the flag. ``relay/main.py`` repeats the same check
@@ -24,7 +26,8 @@ from pathlib import Path
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 DEFAULT_STATE_FILE = Path(__file__).resolve().parent.parent / "relay-state.json"
-DEFAULT_HISTORY_LIMIT = 500
+DEFAULT_HISTORY_LIMIT = 5000
+DEFAULT_MAX_MESSAGE_CHARS = 32768
 DEFAULT_AUDIT_LIMIT = 5000
 DEFAULT_MAX_TOKENS = 5
 
@@ -41,6 +44,7 @@ class RelayConfig:
     allow_public_bind: bool = False
     state_file: Path = DEFAULT_STATE_FILE
     history_limit: int = DEFAULT_HISTORY_LIMIT
+    max_message_chars: int = DEFAULT_MAX_MESSAGE_CHARS
     audit_limit: int = DEFAULT_AUDIT_LIMIT
     max_tokens: int = DEFAULT_MAX_TOKENS
 
@@ -94,6 +98,15 @@ def load_config(env: dict | None = None) -> RelayConfig:
     if history_limit < 1:
         raise ValueError("RELAY_HISTORY_LIMIT must be a positive integer")
     try:
+        max_message_chars = int(
+            env.get("RELAY_MAX_MESSAGE_CHARS") or DEFAULT_MAX_MESSAGE_CHARS)
+    except ValueError as exc:
+        raise ValueError(
+            "RELAY_MAX_MESSAGE_CHARS must be an integer from 1024 to 65536") from exc
+    if not 1024 <= max_message_chars <= 65536:
+        raise ValueError(
+            "RELAY_MAX_MESSAGE_CHARS must be an integer from 1024 to 65536")
+    try:
         audit_limit = int(env.get("RELAY_AUDIT_LIMIT") or DEFAULT_AUDIT_LIMIT)
     except ValueError as exc:
         raise ValueError("RELAY_AUDIT_LIMIT must be a positive integer") from exc
@@ -106,7 +119,8 @@ def load_config(env: dict | None = None) -> RelayConfig:
     if max_tokens < 1:
         raise ValueError("RELAY_MAX_TOKENS_PER_ACCOUNT must be a positive integer")
     return RelayConfig(host=host, port=port, allow_public_bind=allow_public_bind,
-                       state_file=state_file, history_limit=history_limit, audit_limit=audit_limit,
+                       state_file=state_file, history_limit=history_limit,
+                       max_message_chars=max_message_chars, audit_limit=audit_limit,
                        max_tokens=max_tokens)
 
 

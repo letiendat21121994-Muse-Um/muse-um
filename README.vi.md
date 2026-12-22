@@ -322,7 +322,8 @@ Hai lệnh vẫn chạy được cả khi daemon đã chết:
 
 Relay lưu tài khoản (chỉ token hash), phòng, thành viên và lịch sử vào
 `RELAY_STATE_FILE` (mặc định `relay-state.json` trong repo, đã gitignore).
-`RELAY_HISTORY_LIMIT` là số tin gần nhất giữ lại cho mỗi phòng (mặc định 500).
+`RELAY_HISTORY_LIMIT` là số tin gần nhất giữ lại cho mỗi phòng (mặc định 5000).
+`RELAY_MAX_MESSAGE_CHARS` là số ký tự tối đa của một tin trong phòng (mặc định 32768), đủ cho một báo cáo dài trong một tin.
 Hash của pair code, session và Panel root chỉ nằm trong RAM.
 
 ### 7.2. HTTP API (dùng cho Panel web UI)

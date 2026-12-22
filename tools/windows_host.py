@@ -25,7 +25,8 @@ REPO = Path(__file__).resolve().parents[1]
 TAILSCALE_IPV4 = ipaddress.ip_network("100.64.0.0/10")
 LOG = logging.getLogger("windows-host")
 CONFIG_FIELDS = (
-    "RELAY_STATE_FILE", "RELAY_HISTORY_LIMIT", "RELAY_WEB_ORIGIN",
+    "RELAY_STATE_FILE", "RELAY_HISTORY_LIMIT", "RELAY_MAX_MESSAGE_CHARS",
+    "RELAY_WEB_ORIGIN",
     "RELAY_WEB_ALLOW_HTTP", "RELAY_PANEL_KEY", "RELAY_INVOKE_KEY", "RELAY_TLS_CERT",
     "RELAY_TLS_KEY", "MUSE_UM_ROOT_DIR",
 )
@@ -119,7 +120,7 @@ class HostConfig:
             value = data.get(name)
             if value is None or value == "":
                 continue
-            if type(value) is int and name == "RELAY_HISTORY_LIMIT":
+            if type(value) is int and name in ("RELAY_HISTORY_LIMIT", "RELAY_MAX_MESSAGE_CHARS"):
                 value = str(value)
             if not isinstance(value, str) or any(c in value for c in "\x00\r\n"):
                 raise PreflightError(f"{name} must be a valid single-line value in windows-host.json.")

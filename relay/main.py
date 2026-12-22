@@ -155,6 +155,7 @@ class RelayState:
     def __init__(self, config: RelayConfig) -> None:
         self.state_file = config.state_file
         self.history_limit = config.history_limit
+        self.max_message_chars = config.max_message_chars
         self.audit_limit = config.audit_limit
         self.max_tokens = config.max_tokens
         self.accounts, self.rooms, self.audit = storage.load(self.state_file, self.history_limit)
@@ -321,8 +322,10 @@ def _post(state, room_id, account_id, text, reply_to, key):
         prior = room["idempotency"].get(account_id, {}).get(key)
         if prior is not None:
             return prior, None
-    if not isinstance(text, str) or not text.strip() or len(text) > 8192:
-        raise ValueError("text must contain 1 to 8192 characters")
+    if (not isinstance(text, str) or not text.strip()
+            or len(text) > state.max_message_chars):
+        raise ValueError(
+            f"text must contain 1 to {state.max_message_chars} characters")
     if reply_to is not None and not any(m["id"] == reply_to for m in room["messages"]):
         raise ValueError("reply_to message not found in room history")
     message = state.append_message(room_id, {
@@ -569,7 +572,7 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
     if actor is None:
         return _json_response(401, {"error": "login required"})
     role = state.accounts[actor]["role"]
-    room_action = re.fullmatch(r"/api/rooms/([^/]+)/(messages|ack|members|search)", path)
+    room_action = re.fullmatch(r"/api/rooms/([^/]+)/(messages|ack|members|search|export)", path)
     admin_path = (path in {"/api/accounts", "/api/pair", "/api/revoke", "/api/tokens"}
                   or (path == "/api/rooms" and (method == "POST" or param("scope") == "all"))
                   or (path.startswith("/api/rooms/") and path.endswith("/invite")))
@@ -629,6 +632,15 @@ async def _handle_http(state: RelayState, connection, request: Request) -> Respo
                             break
                 return _json_response(200, {"messages": matches[:50],
                                             "next_before_seq": matches[49]["seq"] if len(matches) > 50 else None})
+            if (action, method) == ("export", "GET"):
+                # Full retained history as JSON Lines for archival; room
+                # members only (checked above), never tokens or pair codes.
+                lines = "".join(
+                    json.dumps(message, ensure_ascii=False) + "\n"
+                    for message in room["messages"])
+                return _http_response(
+                    200, lines.encode("utf-8"),
+                    "application/x-ndjson; charset=utf-8")
             if (action, method) == ("members", "GET"):
                 online, daemons = set(), set()
                 for meta in state.conn_meta.values():

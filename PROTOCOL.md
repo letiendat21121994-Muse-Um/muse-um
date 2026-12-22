@@ -61,7 +61,9 @@ Accounts and rooms load on startup from `RELAY_STATE_FILE` (default:
 `relay-state.json` at the checkout root). Changes are written atomically
 before a success response; failed writes return `STATE_UNAVAILABLE` (HTTP
 500 for HTTP mutations). Use one Relay per state file. A room retains the
-newest `RELAY_HISTORY_LIMIT` messages (default 500), in chronological order.
+newest `RELAY_HISTORY_LIMIT` messages (default 5000), in chronological order.
+A room message holds at most `RELAY_MAX_MESSAGE_CHARS` characters
+(default 32768), so a long report fits in one message.
 Pair codes, live sessions and Panel roots are not persisted.
 
 Snapshot version 2 adds `role` (`owner`, `admin`, `member`), `revoked`
